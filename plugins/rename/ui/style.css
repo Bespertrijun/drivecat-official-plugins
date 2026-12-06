@@ -197,6 +197,7 @@ select option {
 .btn:active { transform: scale(0.97); }
 .btn-secondary { background: var(--dc-bg-elevated); color: var(--dc-text-primary); border: 1px solid var(--dc-border); }
 .btn-secondary:hover { filter: brightness(0.96); }
+.btn-secondary:disabled { opacity: 0.5; cursor: not-allowed; filter: none; transform: none; }
 .btn-danger { background: var(--dc-error); color: #fff; }
 .btn-sm { padding: 5px 12px; font-size: 12px; }
 .btn-link { background: none; border: none; color: var(--dc-primary); cursor: pointer; font-size: 12px; }
@@ -264,6 +265,8 @@ select option {
 }
 /* select 被自绘下拉包装后 flex 项是 .dc-select 容器 */
 .template-bar select, .template-bar .dc-select { flex: 1; }
+/* 当前模板提示：紧贴模板栏下方，借用模板栏的下边距 */
+.template-current { margin: -10px 0 16px; }
 
 /* ── 规则卡片 ── */
 .rule-card {
@@ -474,6 +477,8 @@ select option {
   box-shadow: 0 10px 25px -5px rgba(0, 0, 0, 0.1), 0 8px 10px -6px rgba(0, 0, 0, 0.1);
   animation: dc-modal-in 0.2s ease;
 }
+/* 确认类弹窗会把焦点放在容器上（见 app.js openModal），容器本身不需要焦点框 */
+.modal-content:focus { outline: none; }
 .modal-content h3 {
   font-size: 16px;
   font-weight: 600;
@@ -605,6 +610,8 @@ select option {
     padding: 14px;
   }
   .template-bar .btn { width: 100%; min-height: 44px; }
+  /* 与模板栏内边距对齐 */
+  .template-current { margin: -8px 14px 16px; }
 
   /* 规则卡片 */
   .rule-card {

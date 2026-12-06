@@ -33,6 +33,7 @@
     // Step 2
     rules: [],
     templates: [],
+    currentTemplate: null,  // 最后加载/另存的模板名，「更新模板」覆盖的就是它
     // Step 3
     concurrency: 10,
     pauseMs: 1000,
@@ -548,8 +549,28 @@
 
   // ── Templates ──
 
-  var modalMode = 'save'  // 'save' | 'delete'
+  // 'save'      另存为：输入名称
+  // 'overwrite' 另存为撞名：确认覆盖已有模板
+  // 'update'    更新模板：确认用当前规则覆盖当前模板
+  // 'delete'    删除模板：确认删除
+  var modalMode = 'save'
   var modalTemplateName = ''
+
+  // 纯确认类弹窗（无输入框），都是不可撤销操作，确认按钮统一标红
+  var CONFIRM_MODALS = {
+    delete: {
+      title: '删除模板', btn: '删除',
+      hint: function (n) { return '确定要删除模板「' + n + '」吗？' },
+    },
+    update: {
+      title: '更新模板', btn: '覆盖',
+      hint: function (n) { return '确定用当前规则覆盖模板「' + n + '」吗？' },
+    },
+    overwrite: {
+      title: '模板已存在', btn: '覆盖',
+      hint: function (n) { return '模板「' + n + '」已存在，是否覆盖？' },
+    },
+  }
 
   function openModal(mode, templateName) {
     modalMode = mode
@@ -557,15 +578,15 @@
     var overlay = document.getElementById('modal-overlay')
     var input = document.getElementById('modal-input')
     var confirmBtn = document.getElementById('modal-confirm-btn')
-    if (mode === 'delete') {
-      document.getElementById('modal-title').textContent = '删除模板'
-      document.getElementById('modal-hint').textContent =
-        '确定要删除模板「' + modalTemplateName + '」吗？'
+    var confirm = CONFIRM_MODALS[mode]
+    if (confirm) {
+      document.getElementById('modal-title').textContent = confirm.title
+      document.getElementById('modal-hint').textContent = confirm.hint(modalTemplateName)
       input.style.display = 'none'
-      confirmBtn.textContent = '删除'
+      confirmBtn.textContent = confirm.btn
       confirmBtn.classList.add('btn-danger')
     } else {
-      document.getElementById('modal-title').textContent = '保存模板'
+      document.getElementById('modal-title').textContent = '另存为模板'
       document.getElementById('modal-hint').textContent = '请输入新模板的名称：'
       input.style.display = ''
       input.value = ''
@@ -573,27 +594,59 @@
       confirmBtn.classList.remove('btn-danger')
     }
     overlay.style.display = 'flex'
-    if (mode === 'save') input.focus()
+    // 确认类：焦点移到弹窗本身而非任何按钮，避免回车连发误触「覆盖/删除」，
+    // 也让 Tab 从弹窗内开始
+    if (confirm) document.getElementById('modal-content').focus()
+    else input.focus()
   }
 
+  // 只采用最后一次发出的拉取：迟到的旧结果可能缺少刚保存的模板，
+  // 采用它会让 renderTemplateSelect 误以为当前模板已被删除
+  var templatesReq = 0
+
   function loadTemplates() {
+    var req = ++templatesReq
     DriveCat.api('GET', '/rename/templates')
       .then(function (res) {
+        if (req !== templatesReq) return
         state.templates = res.templates || []
         renderTemplateSelect()
       })
       .catch(function () { /* ignore */ })
   }
 
+  // 写操作成功后先按后端语义更新本地列表并刷新界面，再拉取同步：
+  // 拉取失败或变慢时，撞名检查、当前模板提示、「更新模板」目标仍然正确
+  function syncTemplates(templates) {
+    state.templates = templates
+    renderTemplateSelect()
+    loadTemplates()
+  }
+
   function renderTemplateSelect() {
     var sel = document.getElementById('template-select')
     sel.innerHTML = '<option value="">— 选择模板 —</option>'
+    var currentIdx = -1
     state.templates.forEach(function (t, i) {
       var opt = document.createElement('option')
       opt.value = i
       opt.textContent = t.name
       sel.appendChild(opt)
+      if (t.name === state.currentTemplate) currentIdx = i
     })
+    // 当前模板已不在列表里（被删除）→ 清空，「更新模板」随之置灰
+    if (currentIdx < 0) state.currentTemplate = null
+    // 重建选项会丢失选中项，选回当前模板
+    sel.value = currentIdx < 0 ? '' : String(currentIdx)
+    renderCurrentTemplate()
+  }
+
+  function renderCurrentTemplate() {
+    var name = state.currentTemplate
+    var label = document.getElementById('template-current')
+    label.textContent = name ? '当前模板：' + name : ''
+    label.style.display = name ? '' : 'none'
+    document.getElementById('btn-update-template').disabled = !name
   }
 
   function loadTemplate() {
@@ -604,9 +657,24 @@
       return
     }
     state.rules = JSON.parse(JSON.stringify(state.templates[idx].rules))
+    state.currentTemplate = state.templates[idx].name
+    loadSeq++
+    renderCurrentTemplate()
     renderRules()
     triggerPreview()
     DriveCat.toast('已加载模板: ' + state.templates[idx].name, 'success')
+  }
+
+  function updateTemplate() {
+    if (!state.currentTemplate) {
+      DriveCat.toast('请先加载一个模板', 'warning')
+      return
+    }
+    if (getRuleSpecs().length === 0) {
+      DriveCat.toast('请先添加规则', 'warning')
+      return
+    }
+    openModal('update', state.currentTemplate)
   }
 
   function saveTemplate() {
@@ -633,33 +701,57 @@
   }
 
   function confirmModal() {
+    var tplName = modalTemplateName
     if (modalMode === 'delete') {
-      var tplName = modalTemplateName
       closeModal()
+      // 删的若是当前模板，renderTemplateSelect 重建列表时会把它清空
       DriveCat.api('DELETE', '/rename/templates/' + encodeURIComponent(tplName))
         .then(function () {
           DriveCat.toast('模板已删除: ' + tplName, 'success')
-          loadTemplates()
+          syncTemplates(state.templates.filter(function (t) { return t.name !== tplName }))
         }).catch(function () {
           DriveCat.toast('删除失败', 'error')
         })
       return
     }
+    if (modalMode === 'update' || modalMode === 'overwrite') {
+      closeModal()
+      putTemplate(tplName, modalMode === 'update' ? '模板已更新: ' : '模板已保存: ')
+      return
+    }
 
-    var name = document.getElementById('modal-input').value
-    if (!name || !name.trim()) {
+    var name = document.getElementById('modal-input').value.trim()
+    if (!name) {
       DriveCat.toast('请输入模板名称', 'warning')
       return
     }
+    if (state.templates.some(function (t) { return t.name === name })) {
+      // 弹窗不关，原地切成覆盖确认
+      openModal('overwrite', name)
+      return
+    }
     closeModal()
+    putTemplate(name, '模板已保存: ')
+  }
 
-    var ruleSpecs = getRuleSpecs()
+  // 每次「加载」自增。保存请求在途期间若用户加载过模板（哪怕又加载回同一个），
+  // 界面规则已不是这次保存的内容，响应回来时不能再把当前模板切过去
+  var loadSeq = 0
+
+  // 后端同名即覆盖；保存成功后该模板成为当前模板（另存为也切过去）
+  function putTemplate(name, okPrefix) {
+    var seq = loadSeq
+    var rules = getRuleSpecs()
     DriveCat.api('POST', '/rename/templates', {
-      name: name.trim(),
-      rules: ruleSpecs,
+      name: name,
+      rules: rules,
     }).then(function () {
-      DriveCat.toast('模板已保存', 'success')
-      loadTemplates()
+      if (seq === loadSeq) state.currentTemplate = name
+      DriveCat.toast(okPrefix + name, 'success')
+      // 后端语义：同名删旧、追加到末尾
+      var list = state.templates.filter(function (t) { return t.name !== name })
+      list.push({ name: name, rules: rules })
+      syncTemplates(list)
     }).catch(function () {
       DriveCat.toast('保存失败', 'error')
     })
@@ -939,6 +1031,7 @@
     addRule: addRule,
     clearSelection: clearSelection,
     loadTemplate: loadTemplate,
+    updateTemplate: updateTemplate,
     saveTemplate: saveTemplate,
     deleteTemplate: deleteTemplate,
     closeModal: closeModal,
@@ -946,12 +1039,21 @@
     doExecute: doExecute,
   }
 
-  // 绑定 Enter 键保存模板
-  document.getElementById('modal-input').addEventListener('keydown', function(e) {
-    if (e.key === 'Enter') {
-      confirmModal()
-    } else if (e.key === 'Escape') {
+  // 弹窗键盘：挂在 document 上，输入框隐藏、焦点不在其中时 Esc 也能关闭。
+  // Enter 只在输入名称阶段、且焦点在输入框时提交：焦点在按钮上时由按钮自身的
+  // 回车激活处理，这里再提交会重复。确认类弹窗打开时焦点移到弹窗本身（见 openModal），
+  // 回车（含按住连发）不会落到「覆盖/删除」按钮上
+  document.addEventListener('keydown', function (e) {
+    if (document.getElementById('modal-overlay').style.display !== 'flex') return
+    // 输入法组词中：回车是把拼音/字母上屏、Esc 是取消组词，都不是给弹窗的。
+    // Safari 上屏那一下 isComposing 已为 false，只能靠 keyCode 229 识别
+    if (e.isComposing || e.keyCode === 229) return
+    if (e.key === 'Escape') {
       closeModal()
+    } else if (e.key === 'Enter' && modalMode === 'save' && !e.repeat &&
+               e.target === document.getElementById('modal-input')) {
+      e.preventDefault()
+      confirmModal()
     }
   })
 

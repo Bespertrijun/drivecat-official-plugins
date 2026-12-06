@@ -63,9 +63,11 @@
       <div class="template-bar">
         <select id="template-select"><option value="">— 选择模板 —</option></select>
         <button class="btn btn-sm btn-secondary" onclick="App.loadTemplate()">加载</button>
-        <button class="btn btn-sm btn-secondary" onclick="App.saveTemplate()">保存当前</button>
+        <button class="btn btn-sm btn-secondary" id="btn-update-template" onclick="App.updateTemplate()" disabled>更新模板</button>
+        <button class="btn btn-sm btn-secondary" onclick="App.saveTemplate()">另存为</button>
         <button class="btn btn-sm btn-secondary" onclick="App.deleteTemplate()">删除</button>
       </div>
+      <p class="hint template-current" id="template-current" style="display:none"></p>
 
       <!-- 规则列表 -->
       <div id="rules-list"></div>
@@ -140,8 +142,8 @@
     </div>
     <!-- ====== 模态框 ====== -->
     <div id="modal-overlay" class="modal-overlay" style="display:none">
-      <div class="modal-content">
-        <h3 id="modal-title">保存模板</h3>
+      <div class="modal-content" id="modal-content" tabindex="-1">
+        <h3 id="modal-title">另存为模板</h3>
         <p class="hint" id="modal-hint">请输入新模板的名称：</p>
         <input type="text" id="modal-input" placeholder="例如：动漫去除前缀" autocomplete="off" />
         <div class="modal-actions">

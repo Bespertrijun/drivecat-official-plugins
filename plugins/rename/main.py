@@ -174,7 +174,9 @@ class RenamePlugin(PluginInterface):
             )
             return {"ok": True}
 
-        @router.delete("/templates/{name}")
+        # :path —— 模板名可含 "/"：前端编码成 %2F，但路由匹配前会被还原成 "/"，
+        # 普通 {name} 只匹配单段路径，带 "/" 的模板会 404 删不掉
+        @router.delete("/templates/{name:path}")
         async def delete_template(name: str):
             """删除一个模板。"""
             fs = context.get_fs()
