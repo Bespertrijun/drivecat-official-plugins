@@ -33,6 +33,7 @@ class PluginUIHook(BaseModel):
     label: str
     icon: str = ""
     match: Dict[str, Any] = {}
+    entry: str = ""  # 可选，覆盖 PluginUIManifest.entry 实现多入口（与宿主一致）
 
 
 class PluginUIManifest(BaseModel):
