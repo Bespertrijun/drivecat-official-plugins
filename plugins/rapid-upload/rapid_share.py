@@ -281,7 +281,7 @@ class ShareService:
                            max_challenges: int = 0) -> Dict[str, Any]:
         relay_url = self.get_settings().get("relay_url", "")
         if not relay_url:
-            raise UserError("还没有配置 Relay 地址：请先到插件主页的「设置」里填写 Relay 地址")
+            raise UserError("还没有配置 Relay 地址：Relay 需要自己部署，部署后到插件主页的「设置」里填写 Relay 地址")
         if not items:
             raise UserError("请至少选择一个文件或目录")
         if not is_int(ttl_seconds) or not (ttl_seconds == 0 or TTL_MIN <= ttl_seconds <= TTL_MAX):

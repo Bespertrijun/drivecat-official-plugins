@@ -25,7 +25,7 @@
         <button class="btn small" id="shares-refresh">刷新</button>
       </div>
       <div class="msg" id="relay-status"></div>
-      <div id="relay-missing" class="notice hidden">还没有配置 Relay 地址，暂时不能创建分享。请到「设置」里填写。</div>
+      <div id="relay-missing" class="notice hidden">还没有配置 Relay 地址，暂时不能创建分享（接收分享、导出旧分享码不受影响）。Relay 需要自己部署，见「设置」里的说明。</div>
       <div id="share-list"></div>
     </section>
 
@@ -60,6 +60,7 @@
       <div class="card">
         <h3 style="margin-top:0">Relay 中转服务</h3>
         <p class="hint">创建分享时把加密后的文件清单存到这里，并通过它转发校验请求。接收时链接里自带 Relay 地址；局域网内的自建 Relay 只有在这里配置后才允许连接。</p>
+        <p class="hint">Relay 需要自己部署（一个 Docker 容器 + 一个 HTTPS 域名），部署方法见 github.com/Bespertrijun/drivecat-115-relay。只接收分享不用配置。</p>
         <label class="field" for="set-relay">Relay 地址</label>
         <div class="inline"><input type="text" id="set-relay" placeholder="https://relay.example.com"><button class="btn" id="set-test">测试连接</button></div>
       </div>
