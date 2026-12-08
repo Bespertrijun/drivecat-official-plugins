@@ -1,0 +1,11 @@
+{
+  "name": "PrettyServer 媒体服务助手",
+  "author": "DriveCat",
+  "description": "统一管理 Plex / Emby / Jellyfin 媒体服务器：演员中文化、拼音排序与搜索、定时扫库、网盘上传 / 转存后实时刷新、多版本合并、中文标题修正及 Plex / Emby 观看进度同步。",
+  "hooks": ["after_upload", "after_transfer"],
+  "permissions": ["fs.read", "fs.write", "drive.upload", "drive.config.list"],
+  "source": "official",
+  "source_url": "https://github.com/Bespertrijun/drivecat-official-plugins",
+  "entry": "main.PrettyServerPlugin",
+  "ui": {"mode": "iframe", "entry": "ui/index.html", "hooks": []}
+}

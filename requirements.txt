@@ -5,6 +5,13 @@ fastapi>=0.100
 pydantic>=2.0
 loguru>=0.7
 uvicorn>=0.20
+# pretty-server（宿主同样提供）
+aiohttp>=3.8
+apscheduler>=3.10
+PyYAML>=6.0
+
+# 测试
+httpx>=0.24
 
 # 构建 & 签名
 cryptography>=41.0

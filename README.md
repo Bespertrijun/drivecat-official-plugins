@@ -1010,6 +1010,27 @@ UI 端通过 `DriveCat.api(method, path, body)` 调用，`path` 只需写 `/{pre
 - **沙箱执行** — 钩子 handler 在进程沙箱中执行，连续失败 3 次会被自动禁用。
 - **卸载自动清理** — 框架会自动注销钩子和删除路由，`on_unload` 中只需清理插件自身资源。
 - **元数据唯一来源** — `manifest.json` 是插件元数据的唯一真相源。`get_meta()` 应直接读取 manifest，避免硬编码导致版本号、描述等在两处漂移。
+
+### 7. 第三方依赖规范
+
+DriveCat 安装插件时只验证签名并解压 `plugin.zip`，**不会在运行时执行 `pip install`**。插件依赖应遵循以下原则：
+
+1. **优先复用标准库与宿主已有依赖**
+   - 宿主已内置 `fastapi`、`pydantic`、`aiohttp`、`apscheduler`、`loguru`、`PyYAML`、`cryptography` 等常用库，可直接导入。
+2. **确需额外纯 Python 库时，采用 `_vendor/` 内嵌（Vendor）方式**
+   - 将纯 Python 三方库源码放入插件目录下的 `_vendor/`（如 `plugins/my-plugin/_vendor/pypinyin/`），提交至仓库，由 `scripts/build.py` 一并打包并纳入 Ed25519 签名验证，确保离线、NAS、ARM64 等环境开箱即用。
+   - **加载方式**：将 `_vendor/` **追加到 `sys.path` 末尾**（使用 `append`，不要 `insert(0, ...)`，避免覆盖宿主库）：
+     ```python
+     _vendor_dir = str(Path(__file__).resolve().parent / "_vendor")
+     if _vendor_dir not in sys.path:
+         sys.path.append(_vendor_dir)
+     ```
+     若钩子 handler 在沙箱子进程中也会用到内嵌库，请确保上述路径注入位于模块顶层或 handler 内，保证子进程加载时同样生效。
+3. **内嵌约束**
+   - **仅限纯 Python 库**：禁止依赖带 C/C++ 编译扩展（`.so` / `.pyd`）的包（如原生 `OpenCC`），避免跨架构（amd64 / arm64）及宿主 Python 升级时的 ABI 失效问题；此类需求应改用纯 Python 实现或静态词典文件。
+   - **禁止内嵌宿主同名核心库**：不得在 `_vendor/` 中放入与宿主同名的包（如 `fastapi`、`pydantic`、`aiohttp`、`sqlalchemy`、`cryptography` 等），防止同进程下污染 `sys.modules` 引发版本冲突。
+   - **精简与合规**：保留上游 `LICENSE` 并在插件文档中注明内嵌库版本与来源；移除测试、示例等非运行文件以控制 zip 体积。
+
 ## 本地开发与测试（Plugin Dev Runtime）
 
 插件开发者无需安装 DriveCat 主服务，使用内置的 **Plugin Dev Runtime** 即可在本地测试插件 UI 和后端逻辑。

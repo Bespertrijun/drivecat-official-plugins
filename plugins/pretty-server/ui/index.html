@@ -1,0 +1,173 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>PrettyServer 媒体服务助手</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <main id="app">
+    <header class="page-header">
+      <div>
+        <h1>PrettyServer 媒体服务助手</h1>
+        <p class="hint">管理 Plex / Emby / Jellyfin：演员中文化、拼音排序与搜索、定时扫库、多版本合并、中文标题修正、观看进度同步。</p>
+      </div>
+      <button class="btn btn-secondary btn-small" id="btn-refresh" type="button">刷新</button>
+    </header>
+
+    <section class="overview" id="overview" aria-live="polite"></section>
+    <p class="banner err" id="load-warning" hidden></p>
+
+    <nav class="tabs" role="tablist">
+      <button class="tab active" type="button" role="tab" data-tab="servers" aria-selected="true">服务器与任务</button>
+      <button class="tab" type="button" role="tab" data-tab="sync" aria-selected="false">观看同步</button>
+      <button class="tab" type="button" role="tab" data-tab="refresh" aria-selected="false">实时刷新</button>
+      <button class="tab" type="button" role="tab" data-tab="logs" aria-selected="false">运行日志</button>
+      <button class="tab" type="button" role="tab" data-tab="env" aria-selected="false">环境与迁移</button>
+    </nav>
+
+    <!-- 服务器与任务 -->
+    <section class="panel" id="panel-servers" role="tabpanel">
+      <div class="panel-actions">
+        <button class="btn btn-primary btn-small" id="btn-add-server" type="button">添加服务器</button>
+      </div>
+      <div id="server-form-slot"></div>
+      <div id="server-list"></div>
+    </section>
+
+    <!-- 观看同步 -->
+    <section class="panel" id="panel-sync" role="tabpanel" hidden>
+      <div class="panel-actions">
+        <p class="hint">仅支持 Plex ↔ Emby、Emby ↔ Emby、Plex ↔ Plex。Emby 需使用账号登录（同步按用户记录观看）。</p>
+        <button class="btn btn-primary btn-small" id="btn-add-sync" type="button">新建同步任务</button>
+      </div>
+      <div id="sync-form-slot"></div>
+      <div id="sync-list"></div>
+    </section>
+
+    <!-- 实时刷新 -->
+    <section class="panel" id="panel-refresh" role="tabpanel" hidden>
+      <div class="panel-actions">
+        <p class="hint">网盘上传或转存完成后，通知媒体服务器只扫描新文件所在的文件夹。适用于用 rclone 等把网盘挂载给媒体服务器的场景。</p>
+        <button class="btn btn-primary btn-small" id="btn-add-rule" type="button">添加规则</button>
+      </div>
+      <div id="refresh-warnings"></div>
+      <div id="rule-form-slot"></div>
+      <div id="rule-list"></div>
+      <section class="card">
+        <div class="card-head">
+          <h2>刷新队列</h2>
+          <span class="muted" id="queue-count"></span>
+        </div>
+        <div class="card-body" id="refresh-queue"></div>
+      </section>
+    </section>
+
+    <!-- 运行日志 -->
+    <section class="panel" id="panel-logs" role="tabpanel" hidden>
+      <div class="filters">
+        <select id="log-owner" aria-label="服务器 / 同步任务"><option value="">全部来源</option></select>
+        <select id="log-type" aria-label="任务类型"><option value="">全部任务</option></select>
+        <select id="log-level" aria-label="级别">
+          <option value="">全部级别</option>
+          <option value="INFO">INFO 及以上</option>
+          <option value="WARNING">WARNING 及以上</option>
+          <option value="ERROR">仅 ERROR</option>
+        </select>
+        <select id="log-view" aria-label="视图">
+          <option value="runs">运行记录</option>
+          <option value="logs">逐条日志</option>
+        </select>
+        <button class="btn btn-secondary btn-small" id="btn-log-clear" type="button">清空</button>
+      </div>
+      <div id="log-list"></div>
+      <div class="pager">
+        <button class="btn btn-secondary btn-small" id="btn-log-prev" type="button">上一页</button>
+        <span class="hint" id="log-page"></span>
+        <button class="btn btn-secondary btn-small" id="btn-log-next" type="button">下一页</button>
+      </div>
+    </section>
+
+    <!-- 环境与迁移 -->
+    <section class="panel" id="panel-env" role="tabpanel" hidden>
+      <form id="env-form" class="card" novalidate>
+        <div class="card-head"><h2>环境设置</h2></div>
+        <div class="card-body">
+          <div class="form-grid">
+            <div class="control-group">
+              <label for="env-tmdb-api">TMDB API Key</label>
+              <input type="password" id="env-tmdb-api" autocomplete="off" spellcheck="false">
+              <p class="field-hint" id="env-tmdb-hint">演员中文化、标题修正需要。</p>
+              <label class="check"><input type="checkbox" id="env-clear-tmdb"> 清除已保存的 Key</label>
+            </div>
+            <div class="control-group">
+              <label for="env-tmdb-base">TMDB API 地址</label>
+              <input type="url" id="env-tmdb-base" placeholder="https://api.tmdb.org" spellcheck="false">
+              <p class="field-hint">可填自建反代。更换地址后需重新填写 API Key。</p>
+            </div>
+            <div class="control-group">
+              <label for="env-concurrent">每台服务器并发数</label>
+              <input type="number" id="env-concurrent" min="1" max="100" step="1" inputmode="numeric">
+              <p class="field-hint">1–100，默认 10。越大越快，对媒体服压力也越大。</p>
+            </div>
+            <div class="control-group">
+              <label for="env-log-level">日志级别</label>
+              <select id="env-log-level">
+                <option value="DEBUG">DEBUG（含逐条跳过）</option>
+                <option value="INFO">INFO（含逐条改动）</option>
+                <option value="WARNING">WARNING（默认）</option>
+                <option value="ERROR">ERROR</option>
+              </select>
+              <p class="field-hint">每次运行的摘要始终记录，不受级别影响。</p>
+            </div>
+          </div>
+          <div class="control-group">
+            <label class="check"><input type="checkbox" id="env-proxy-enabled"> TMDB 请求使用 HTTP 代理</label>
+            <input type="text" id="env-proxy-http" placeholder="http://user:pass@127.0.0.1:7890" spellcheck="false" autocomplete="off">
+            <p class="field-hint">只用于访问 TMDB，媒体服务器请求不走代理。密码以 ****** 显示，保持不变即沿用。</p>
+          </div>
+
+          <div class="subsection">
+            <div class="subsection-head">
+              <h3>多音词典（拼音排序）</h3>
+              <button class="btn btn-secondary btn-small" id="btn-add-phrase" type="button">添加词条</button>
+            </div>
+            <p class="field-hint">标题中匹配到的词直接使用这里的首字母（最长匹配优先），其余文字按拼音计算。</p>
+            <div id="phrase-list" class="phrase-list"></div>
+            <div class="preview-row">
+              <input type="text" id="preview-title" placeholder="输入标题试算，如 九重天之神藏" aria-label="试算标题">
+              <input type="text" id="preview-tmdbid" placeholder="TMDB ID（可选）" aria-label="TMDB ID" inputmode="numeric">
+              <button class="btn btn-secondary btn-small" id="btn-preview" type="button">试算</button>
+            </div>
+            <pre class="preview-result" id="preview-result" hidden></pre>
+          </div>
+        </div>
+        <div class="card-foot">
+          <p class="status" id="env-status" role="status" aria-live="polite"></p>
+          <button class="btn btn-primary" id="btn-env-save" type="submit">保存设置</button>
+        </div>
+      </form>
+
+      <section class="card">
+        <div class="card-head">
+          <h2>从原版 PrettyServer 迁移</h2>
+        </div>
+        <div class="card-body">
+          <p class="field-hint">粘贴或上传原版 <code>config.yaml</code>（main / docker 分支均可）。先预览，确认后才会写入。登录账号、两步验证、日志路径等独立版设置不会导入。</p>
+          <textarea id="import-yaml" rows="8" spellcheck="false" placeholder="Server:&#10;  - name: emby1&#10;    type: emby&#10;    ..."></textarea>
+          <div class="row-actions">
+            <label class="btn btn-secondary btn-small file-btn">选择文件<input type="file" id="import-file" accept=".yaml,.yml,text/yaml,text/plain"></label>
+            <button class="btn btn-primary btn-small" id="btn-import-preview" type="button">解析预览</button>
+          </div>
+          <div id="import-preview"></div>
+          <p class="status" id="import-status" role="status" aria-live="polite"></p>
+        </div>
+      </section>
+    </section>
+  </main>
+
+  <script src="../_shared/sdk.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>
