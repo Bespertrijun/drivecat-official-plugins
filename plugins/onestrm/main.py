@@ -1,6 +1,7 @@
 """OneStrm 自动工具: host hooks, scheduler and plugin UI APIs."""
 
 import asyncio
+import contextlib
 import functools
 import json
 import logging
@@ -37,14 +38,23 @@ from onestrm_state import State
 _active_dispatcher = None
 
 
+def hook_log(ctx):
+    """Logger inside the hook sandbox. Newer hosts hand ctx.logger: its lines are carried back to the main process
+    and land in the DriveCat log as this plugin's. Older hosts have none; stdlib logging there only reaches the
+    host's console."""
+    return getattr(ctx, "logger", None) or logging.getLogger(__name__)
+
+
 def after_upload(directory, ctx):
     """Synchronous, pickleable hook, as required by the real host process sandbox."""
     try:
         if ctx.hook_name == "after_upload":
             State(directory).capture(ctx.data)
-    except Exception:  # noqa: BLE001 - isolate plugin failures from the completed upload
+    except Exception as exc:  # noqa: BLE001 - isolate plugin failures from the completed upload
         # Upload success is already committed; a failed handoff drops the event, it is not backfilled.
-        logging.getLogger(__name__).warning("OneStrm 事件交接失败，本次上传事件不会通知")
+        # Only the error type is logged: raw DB errors may carry paths or row contents.
+        with contextlib.suppress(Exception):
+            hook_log(ctx).warning(f"OneStrm 事件交接失败（{type(exc).__name__}），本次上传事件不会通知")
 
 
 async def scheduled_poll():

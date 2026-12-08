@@ -17,6 +17,7 @@ import unittest
 import zipfile
 from datetime import datetime, timezone
 from pathlib import Path
+from types import SimpleNamespace
 
 ROOT = Path(__file__).resolve().parents[1]
 BACKEND = Path(os.environ.get("DRIVECAT_BACKEND", ROOT.parent / "DriveCat/backend"))
@@ -36,6 +37,7 @@ from app.plugin.sandbox import PluginSandbox
 from apscheduler.jobstores.sqlalchemy import SQLAlchemyJobStore
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from fastapi import FastAPI
+from loguru import logger as host_logger
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 
@@ -135,6 +137,37 @@ class HostTests(unittest.IsolatedAsyncioTestCase):
         result = await self.hooks.dispatch("after_upload", HookContext(hook_name="after_upload", data={
             "upload_task_id": task_id, "drive_config_id": drive, "remote_path": path, "filename": "01.mkv"}))
         self.assertTrue(result.success)
+
+    async def test_failed_handoff_is_logged_as_the_plugins(self):
+        """记录事件失败时经 ctx.logger 报告，宿主把它带回主程序、按本插件的日志写出（旧宿主只到终端）。"""
+        if not hasattr(HookContext, "logger"):
+            self.skipTest("this host has no ctx.logger")
+        state_file = Path(self.context.get_fs().root) / "state.sqlite3"
+        mode = state_file.stat().st_mode
+        lines = []
+        sink = host_logger.add(lambda m: lines.append(str(m)), format="{name}:{function} | {level} | {message}")
+        state_file.chmod(0o444)  # 子进程写不进去
+        try:
+            await self.event()
+        finally:
+            state_file.chmod(mode)
+            host_logger.remove(sink)
+        expected = "plugin/onestrm-test:after_upload | WARNING | OneStrm 事件交接失败（OperationalError），本次上传事件不会通知"
+        self.assertIn(expected, [line.rstrip("\n") for line in lines])
+        self.assertEqual(self.sandbox._failure_counts.get("onestrm-test", 0), 0)  # 钩子本身没有失败
+
+    async def test_older_host_without_ctx_logger_falls_back_to_stdlib_logging(self):
+        root = Path(self.context.get_fs().root)
+        state_file = root / "state.sqlite3"
+        mode = state_file.stat().st_mode
+        ctx = SimpleNamespace(hook_name="after_upload", data={"upload_task_id": 1, "drive_config_id": 1})
+        state_file.chmod(0o444)
+        try:
+            with self.assertLogs(plugin.__name__, "WARNING") as logs:
+                self.assertIsNone(plugin.after_upload(str(root), ctx))
+        finally:
+            state_file.chmod(mode)
+        self.assertEqual(logs.output, [f"WARNING:{plugin.__name__}:OneStrm 事件交接失败（OperationalError），本次上传事件不会通知"])
 
     async def test_routes_require_login(self):
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=self.app), base_url="http://host") as anon:
