@@ -19,7 +19,7 @@ import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from fastapi import APIRouter
+from fastapi import APIRouter, Depends
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
@@ -31,6 +31,23 @@ if _plugin_dir not in sys.path:
 from app.plugin.base import HookContext, PluginContext, PluginInterface, PluginMeta
 from rename_engine import RuleSpec
 from rename_manager import RenameManager
+
+
+def _auth_dependencies():
+    """插件接口的登录校验（插件页面里 SDK 自动带上只能访问本插件的 token）。
+
+    新版宿主在 register_router 时已统一加上同样的校验，这里再挂一次，保证旧版宿主上也不会
+    免登录可访问（同一请求里 FastAPI 只执行一次）。DevRT / 单元测试注入的桩宿主没有鉴权层，
+    此时不加；真实宿主里导入失败则直接报错，绝不悄悄放开。
+    """
+    try:
+        from app.auth.deps import get_current_user
+    except ImportError:
+        base = sys.modules.get("app.plugin.base")
+        if base is not None and getattr(base, "__name__", "") != "app.plugin.base":
+            return []
+        raise
+    return [Depends(get_current_user)]
 
 
 # ── API 请求/响应模型 ──
@@ -94,7 +111,7 @@ class RenamePlugin(PluginInterface):
 
         # ── 注册路由 ──
 
-        router = APIRouter()
+        router = APIRouter(dependencies=_auth_dependencies())
 
         # --- 网盘/文件浏览（独立入口 Step 1；前端不直连宿主核心 API） ---
         @router.get("/drives")

@@ -26,7 +26,7 @@ import sys
 from pathlib import Path
 from typing import Optional
 
-from fastapi import APIRouter
+from fastapi import APIRouter, Depends
 from pydantic import BaseModel
 
 # 让同目录模块可被导入（框架用 spec_from_file_location 加载，无包身份）
@@ -118,6 +118,23 @@ def _dispatch_event(config_dir: Optional[str], hook_name: str, ctx: HookContext)
         pass
 
 
+def _auth_dependencies():
+    """插件接口的登录校验（插件页面里 SDK 自动带上只能访问本插件的 token）。
+
+    新版宿主在 register_router 时已统一加上同样的校验，这里再挂一次，保证旧版宿主上也不会
+    免登录可访问（同一请求里 FastAPI 只执行一次）。DevRT / 单元测试注入的桩宿主没有鉴权层，
+    此时不加；真实宿主里导入失败则直接报错，绝不悄悄放开。
+    """
+    try:
+        from app.auth.deps import get_current_user
+    except ImportError:
+        base = sys.modules.get("app.plugin.base")
+        if base is not None and getattr(base, "__name__", "") != "app.plugin.base":
+            return []
+        raise
+    return [Depends(get_current_user)]
+
+
 # ── API 请求模型 ──
 
 
@@ -195,7 +212,7 @@ class NotifyPlugin(PluginInterface):
             )
 
         # ── 注册路由 ──
-        router = APIRouter()
+        router = APIRouter(dependencies=_auth_dependencies())
 
         @router.get("/config")
         async def get_config():

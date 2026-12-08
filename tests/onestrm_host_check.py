@@ -24,9 +24,11 @@ sys.path.insert(0, str(BACKEND))
 
 import httpx
 from aiohttp import web
+from app.auth.service import AuthService
 from app.core import scheduler as host_scheduler
+from app.database import get_db
 from app.models.drive import DriveConfig
-from app.models.user import Base
+from app.models.user import Base, User
 from app.models.watch import UploadTask
 from app.plugin.base import HookContext, PluginContext
 from app.plugin.hooks import HookDispatcher
@@ -61,7 +63,8 @@ class HostTests(unittest.IsolatedAsyncioTestCase):
             db.add_all([DriveConfig(id=1, name="115 A", drive_type="115", config_data={"cookie": "private-cookie"}, is_active=True),
                         DriveConfig(id=2, name="115 B", drive_type="115", config_data={}, is_active=True),
                         DriveConfig(id=3, name="其他盘", drive_type="local", config_data={}, is_active=True),
-                        DriveConfig(id=4, name="已禁用", drive_type="115", config_data={}, is_active=False)])
+                        DriveConfig(id=4, name="已禁用", drive_type="115", config_data={}, is_active=False),
+                        User(username="admin", hashed_password="x")])
             db.commit()
         self.calls = []
         self.received = asyncio.Event()
@@ -87,12 +90,24 @@ class HostTests(unittest.IsolatedAsyncioTestCase):
         self.hooks = HookDispatcher()
         self.hooks.set_sandbox(self.sandbox)
         self.app = FastAPI()
+
+        def db_override():
+            db = self.factory()
+            try:
+                yield db
+            finally:
+                db.close()
+
+        self.app.dependency_overrides[get_db] = db_override   # 真实 get_current_user 查这个库
         self.instance = plugin.OneStrmPlugin()
         self.context = PluginContext("onestrm-test", self.hooks, self.instance.get_meta().permissions,
                                      logging.getLogger(__name__), self.factory, self.app, self.directory / "data")
         self.hooks.set_plugins_ref({"onestrm-test": (self.instance.get_meta(), self.instance, True)})
         await self.instance.on_load(self.context)
-        self.client = httpx.AsyncClient(transport=httpx.ASGITransport(app=self.app), base_url="http://host")
+        # 与插件页面一致：只能访问本插件路由的插件 token
+        token = AuthService.create_access_token(data={"sub": "admin", "scope": "plugin", "plugin_id": "onestrm-test"})
+        self.client = httpx.AsyncClient(transport=httpx.ASGITransport(app=self.app), base_url="http://host",
+                                        headers={"Authorization": f"Bearer {token}"})
         self.prefix = "/api/plugins/onestrm-test/onestrm"
         self.body = {"enabled": True, "drive_id": 1, "base_url": self.url, "token": "secret", "quiet_seconds": 1}
         response = await self.client.post(self.prefix + "/config", json=self.body)
@@ -120,6 +135,14 @@ class HostTests(unittest.IsolatedAsyncioTestCase):
         result = await self.hooks.dispatch("after_upload", HookContext(hook_name="after_upload", data={
             "upload_task_id": task_id, "drive_config_id": drive, "remote_path": path, "filename": "01.mkv"}))
         self.assertTrue(result.success)
+
+    async def test_routes_require_login(self):
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=self.app), base_url="http://host") as anon:
+            self.assertEqual((await anon.get(self.prefix + "/config")).status_code, 401)
+            self.assertEqual((await anon.post(self.prefix + "/config", json=self.body)).status_code, 401)
+            other = AuthService.create_access_token(data={"sub": "admin", "scope": "plugin", "plugin_id": "other"})
+            response = await anon.get(self.prefix + "/config", headers={"Authorization": f"Bearer {other}"})
+            self.assertEqual(response.status_code, 403)
 
     async def test_real_sandbox_scheduler_http_and_reload(self):
         self.add_task()

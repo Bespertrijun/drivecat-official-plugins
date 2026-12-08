@@ -665,6 +665,8 @@ await drive.delete(file_id)         # ❌ PermissionError
 ```python
 context.register_router(router, prefix="/my-route", tags=["标签"])
 # 最终路径: /api/plugins/{plugin_id}/my-route/...
+# 默认要求登录（与宿主接口一致）；确需免登录的接口（如接收外部 webhook）单独建路由器：
+context.register_router(hook_router, prefix="/webhook", public=True)
 ```
 
 #### context.get_fs() — 获取文件存储代理
@@ -907,6 +909,11 @@ SDK 会自动处理：
 ```
 
 UI 端通过 `DriveCat.api(method, path, body)` 调用，`path` 只需写 `/{prefix}/...` 部分。
+
+**鉴权**：宿主默认要求这些路由登录——正式用户 token，或插件页面里 SDK 自动带上的插件 token（只能访问本插件自己的路由，访问其他插件返回 403）。插件页面里请用 `DriveCat.api` / `DriveCat.fetch` 调接口；确需自己用 `fetch` 时，每次请求前用 `DriveCat.getToken()` 取令牌（`Authorization: Bearer <token>`）。插件令牌绑定签发它的登录会话，用户退出登录或修改密码后立即失效。
+
+- 确实需要免登录的接口（如接收外部服务回调），把它们放进单独的路由器，用 `register_router(router, prefix, public=True)` 注册；插件必须自己校验请求来源（签名、密钥等），宿主会记一条警告日志。
+- 旧版宿主不会替插件加鉴权。官方插件都在路由器上再挂一层 `Depends(get_current_user)`（见各插件 `main.py` 的 `_auth_dependencies()`），保证在旧版宿主上同样需要登录；同一请求里 FastAPI 只执行一次，不会重复校验。
 
 ### 6. 注意事项
 

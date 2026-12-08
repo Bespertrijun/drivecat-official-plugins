@@ -8,7 +8,7 @@ import tempfile
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field, field_validator, model_validator
 
 from app.plugin.base import PluginInterface, PluginMeta
@@ -31,6 +31,23 @@ async def scheduled_poll():
     monitor = _active_monitor
     if monitor is not None:
         await asyncio.to_thread(monitor.run)
+
+
+def _auth_dependencies():
+    """插件接口的登录校验（插件页面里 SDK 自动带上只能访问本插件的 token）。
+
+    新版宿主在 register_router 时已统一加上同样的校验，这里再挂一次，保证旧版宿主上也不会
+    免登录可访问（同一请求里 FastAPI 只执行一次）。DevRT / 单元测试注入的桩宿主没有鉴权层，
+    此时不加；真实宿主里导入失败则直接报错，绝不悄悄放开。
+    """
+    try:
+        from app.auth.deps import get_current_user
+    except ImportError:
+        base = sys.modules.get("app.plugin.base")
+        if base is not None and getattr(base, "__name__", "") != "app.plugin.base":
+            return []
+        raise
+    return [Depends(get_current_user)]
 
 
 class PathMapping(BaseModel):
@@ -147,7 +164,7 @@ class QbCleanupPlugin(PluginInterface):
         self.monitor = Monitor(state, lambda: host_snapshot(context, self.config['watcher_ids']), lambda: self.config)
         monitor = self.monitor
         _active_monitor = monitor
-        router = APIRouter()
+        router = APIRouter(dependencies=_auth_dependencies())
 
         def merged(body):
             config = body.model_dump()

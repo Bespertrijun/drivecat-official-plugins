@@ -485,8 +485,12 @@ class PluginContext:
         data_dir = Path(self._data_dir) / self.plugin_id
         return FileProxy(data_dir, can_read, can_write)
 
-    def register_router(self, router: Any, prefix: str = "", tags: Optional[List[str]] = None) -> None:
-        """动态注册 API 路由。"""
+    def register_router(self, router: Any, prefix: str = "", tags: Optional[List[str]] = None,
+                        *, public: bool = False) -> None:
+        """动态注册 API 路由。
+
+        真实宿主默认要求登录（public=True 才免登录）；DevRT 没有鉴权层，不区分 public。
+        """
         safe_prefix = f"/api/plugins/{self.plugin_id}{prefix}"
         final_tags = tags or [self.plugin_id]
         self._app.include_router(router, prefix=safe_prefix, tags=final_tags)
