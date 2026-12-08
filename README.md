@@ -631,6 +631,12 @@ from app.plugin.base import HookContext, PluginContext, PluginInterface, PluginM
 import json
 from pathlib import Path
 
+
+def on_before_rename(ctx: HookContext):
+    # 钩子 handler：模块级的同步函数（在宿主的独立进程里执行，见「context.hooks」）
+    return ctx
+
+
 class MyPlugin(PluginInterface):
 
     def __init__(self):
@@ -649,7 +655,7 @@ class MyPlugin(PluginInterface):
         # 注册钩子
         context.hooks.register(
             "before_rename",
-            self._on_before_rename,
+            on_before_rename,
             plugin_id=context.plugin_id,
         )
 
@@ -668,11 +674,6 @@ class MyPlugin(PluginInterface):
         if self._context:
             self._context.logger.info("[MyPlugin] Unloaded")
         self._context = None
-
-    @staticmethod
-    async def _on_before_rename(ctx: HookContext):
-        # 在此处理钩子逻辑
-        return ctx
 ```
 
 ### 4. 关键 API
@@ -683,12 +684,22 @@ class MyPlugin(PluginInterface):
 # 注册
 context.hooks.register(hook_name, handler, plugin_id=context.plugin_id, priority=100)
 
-# handler 签名
-async def handler(ctx: HookContext) -> Optional[HookContext]:
+# handler：模块级的同步函数
+def handler(ctx: HookContext) -> Optional[HookContext]:
     # ctx.data 是可读写的字典
     # 返回 ctx 表示修改了数据，返回 None 表示不修改
     ...
+
+# 需要插件目录等参数时，用 functools.partial 绑定（绑定的值也要能 pickle）
+context.hooks.register("after_upload", functools.partial(on_upload, str(context.get_fs().root)),
+                       plugin_id=context.plugin_id)
 ```
+
+handler 在宿主的独立进程池里执行（插件出错或卡住不会拖垮宿主），因此：
+
+- 必须是**可 pickle 的模块级同步函数**：`async def`、绑定方法、闭包、lambda 都不行；进程里拿不到 `context`，需要的东西用 `functools.partial` 绑定。
+- 单次最长 30 秒；**连续失败 3 次插件会被自动禁用**，handler 内部要自己捕获异常。
+- 写日志用 `ctx.logger`（见下文「日志」）。Python 自带的 `logging` 在这个进程里没人收集，只会打印到运行 DriveCat 的终端。
 
 **可用钩子：**
 
@@ -758,6 +769,35 @@ results = db.query(SomeModel).all()  # 需 db.read
 db.add(record)                       # 需 db.write
 db.commit()
 db.close()
+```
+
+#### 日志 — context.logger / ctx.logger
+
+插件只通过宿主给的 logger 写日志，用法与 loguru 相同（带参数时 `{}` 按 `str.format` 填充）：
+
+```python
+# 主程序里（on_load、路由、定时任务）
+context.logger.info("已同步 {} 个文件", count)
+
+# 事件处理（钩子 handler）里：info / debug / warning / error / exception
+def on_upload(ctx):
+    try:
+        ...
+    except Exception:
+        ctx.logger.exception("处理 {} 失败", ctx.get("filename"))  # 附带异常堆栈
+```
+
+- **来源由宿主写死**为 `plugin/<插件ID>`：日志页「模块」显示为「插件:<插件名称>」，可按插件筛选；插件管理页的「日志」按钮只看这个插件的日志（最近 200 条）。
+- 消息和异常堆栈里的**换行会转义成 `\n`**（插件写不出伪造的日志行），多行内容显示为一行。
+- `ctx.logger` 的日志在事件处理结束后由宿主带回主程序写出，时间是写出时间；单次最多记 100 条，超出的只记条数；事件处理超时或进程崩溃时，这一次的日志会丢失（宿主另记一条失败）。
+- **兼容旧版宿主**：旧版 DriveCat 的 `ctx` 没有 `logger`，主程序日志的来源也只是代码位置（所以消息前加 `[插件名]` 仍有用）。事件处理里这样退回，本地 Dev Runtime 也走这条路：
+
+```python
+import logging
+
+def hook_log(ctx):
+    """新版宿主用 ctx.logger（进 DriveCat 日志）；旧版没有，退回 logging（只到终端）。"""
+    return getattr(ctx, "logger", None) or logging.getLogger(__name__)
 ```
 
 ### 5. UI 插件开发
@@ -1007,7 +1047,7 @@ UI 端通过 `DriveCat.api(method, path, body)` 调用，`path` 只需写 `/{pre
 - **禁止相对导入** — 框架用 `spec_from_file_location` 加载入口模块，无包身份，`from .xxx import` 会报错。同目录模块用绝对导入 `from xxx import` 即可（前提是已将插件目录加入 `sys.path`）。
 - **权限最小化** — 只声明实际需要的权限，未声明的方法调用会抛 `PermissionError`。
 - **数据存储优先用 FileProxy** — 插件自身数据（模板、配置等）用 `context.get_fs()` 存在 `plugin_data/{plugin_id}/` 下，安全隔离。仅在需要查询宿主数据表时才用 `context.get_db()`。
-- **沙箱执行** — 钩子 handler 在进程沙箱中执行，连续失败 3 次会被自动禁用。
+- **沙箱执行** — 钩子 handler 在进程沙箱中执行：必须是可 pickle 的模块级同步函数，单次最长 30 秒，连续失败 3 次会被自动禁用；日志用 `ctx.logger`（见「日志」）。
 - **卸载自动清理** — 框架会自动注销钩子和删除路由，`on_unload` 中只需清理插件自身资源。
 - **元数据唯一来源** — `manifest.json` 是插件元数据的唯一真相源。`get_meta()` 应直接读取 manifest，避免硬编码导致版本号、描述等在两处漂移。
 
