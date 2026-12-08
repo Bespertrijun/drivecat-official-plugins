@@ -798,7 +798,8 @@ DriveCat.onInit(function (ctx) {
   type: "host.init",
   pluginId: "abc123...",
   payload: {
-    token: "eyJ...",           // 受限 JWT，30 分钟有效
+    token: "eyJ...",           // 受限 JWT，30 分钟有效；到期前宿主会用 host.token 推新令牌
+    token_expires_in: 1800,    // 令牌剩余秒数（新版宿主）
     theme: "dark",             // "dark" 或 "light"
     cssVars: {                 // 宿主当前 CSS 变量
       "--dc-primary": "#6c63ff",
@@ -837,6 +838,18 @@ DriveCat.onInit(function (ctx) {
 | `--dc-success` | 成功色 |
 | `--dc-warning` | 警告色 |
 
+**宿主 → 插件：`host.token`（令牌续期）**
+
+插件令牌 30 分钟有效。新版宿主在到期前 5 分钟自动重签并推送；插件发 `plugin.token.request` 时也会回复：
+
+```js
+{ protocol: "drivecat.plugin.v1", type: "host.token", pluginId: "abc123...",
+  payload: { token: "eyJ...", expires_in: 1800 } }
+// 主登录也已失效、重签失败时：payload: { token: null, error: "unauthorized" }
+```
+
+收到后用新令牌替换旧的；不会重新触发 `host.init`。宿主只向同源的插件页面发送这两条消息，插件也只应接受来自父窗口（`event.source === window.parent`）的宿主消息。
+
 **插件 → 宿主：**
 
 | 消息类型 | payload | 说明 |
@@ -844,6 +857,7 @@ DriveCat.onInit(function (ctx) {
 | `plugin.toast` | `{ message, type }` | 在宿主显示 toast。`type` 可选 `"info"` / `"success"` / `"error"` / `"warning"` |
 | `plugin.resize` | `{ height }` | 通知宿主调整 iframe 高度 |
 | `plugin.close` | — | 通知宿主关闭插件面板 |
+| `plugin.token.request` | — | 请求新的插件令牌（接口返回 401 时），宿主用 `host.token` 回复。10 秒内重复请求只会重发当前令牌 |
 
 #### 5.4 使用共享 SDK
 
@@ -857,9 +871,13 @@ DriveCat.onInit(function (ctx) {
     console.log(ctx.drive_id, ctx.parent_id, ctx.selected_file)
   })
 
-  // API 调用（自动带 token 鉴权）
+  // API 调用（自动带 token 鉴权，令牌过期时自动续期重试）
   DriveCat.api('POST', '/my-plugin/action', { key: 'value' })
     .then(function (res) { /* ... */ })
+
+  // 需要原始 Response（流式响应、自己解析错误信息）时用 DriveCat.fetch，同样自动续期
+  DriveCat.fetch('/my-plugin/stream', { method: 'POST', body: '{}' })
+    .then(function (resp) { /* resp.body.getReader() ... */ })
 
   // 宿主 toast
   DriveCat.toast('操作成功', 'success')
@@ -876,6 +894,9 @@ SDK 会自动处理：
 - `host.init` 握手和 token 管理
 - CSS 变量注入（宿主主题同步）
 - API 请求鉴权（Bearer token）
+- 令牌续期：接收 `host.token`；`DriveCat.api` / `DriveCat.fetch` 遇到 401 时向宿主要新令牌并重试一次
+
+自己拼请求时用 `DriveCat.getToken()` 在每次请求前取令牌，**不要缓存在自己的变量里**（会被续期替换）；遇到 401 可调用 `DriveCat.refreshToken()`（返回 Promise，拿到新令牌后再重试）。旧版 SDK 只在 `host.init` 时拿一次令牌，页面打开 30 分钟后请求会失败——插件随新版 SDK 重新打包即可。
 
 #### 5.5 插件 API 路由
 

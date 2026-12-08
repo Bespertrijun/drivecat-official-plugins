@@ -8,15 +8,6 @@
 ;(function () {
   'use strict'
 
-  var API_BASE = window.location.origin
-  var _token = ''
-
-  // 捕获宿主注入的鉴权 token
-  window.addEventListener('message', function (e) {
-    if (e.data && e.data.protocol === 'drivecat.plugin.v1' && e.data.type === 'host.init') {
-      _token = e.data.payload.token || ''
-    }
-  })
 
   // ── State ──
   var state = {
@@ -800,12 +791,10 @@
     }
     state.retryFileIds = null
 
-    var pluginId = (DriveCat.getContext() || {}).plugin_id || ''
-    var url = API_BASE + '/api/plugins/' + pluginId + '/rename/execute'
-
-    fetch(url, {
+    // 流式响应：用 DriveCat.fetch 拿原始 Response（令牌过期时自动换新再试）
+    DriveCat.fetch('/rename/execute', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + _token },
+      headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(body),
     }).then(function (response) {
       if (!response.ok) {

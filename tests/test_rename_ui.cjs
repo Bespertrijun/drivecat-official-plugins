@@ -94,6 +94,8 @@ function openPlugin(context, opts = {}) {
       onInit(callback) { init = callback }, resize() {},
       toast(message) { warnings.push(message) },
       getContext() { return {} },
+      // 真 SDK 的 DriveCat.fetch 会补 /api/plugins/{id} 前缀和令牌；这里直接交给下面的 fetch 桩
+      fetch(path, init) { return sandbox.fetch(path, init) },
       api(method, path, body) {
         if (method === 'GET' && path === '/rename/templates') {
           if (ctl.failReads) return Promise.reject(new Error('network'))
