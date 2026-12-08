@@ -97,6 +97,8 @@ class FileInfo:
         is_dir: bool = False,
         parent_id: str = "0",
         modified_time: Optional[str] = None,
+        content_hash: Optional[str] = None,
+        download_id: Optional[str] = None,
     ):
         self.id = id
         self.name = name
@@ -105,6 +107,10 @@ class FileInfo:
         self.parent_id = parent_id
         self.modified_time = modified_time
         self.modified_at = modified_time
+        # 文件内容 SHA1（小写 40 位十六进制），目录 / 无哈希文件为 None
+        self.content_hash = content_hash
+        # 下载专用标识（如 115 pickcode），None 时回退到 id
+        self.download_id = download_id
 
 
 # ── FileProxy（完整实现，从 base.py 复制） ──

@@ -1,0 +1,37 @@
+{
+  "name": "115 秒传",
+  "author": "DriveCat",
+  "description": "115 SHA1 在线秒传分享：把 115 里的文件 / 目录生成加密分享链接，对方用自己的 115 秒存（不传数据、不走官方分享审核）；也支持旧 115:// 分享码导入导出",
+  "hooks": [],
+  "permissions": [
+    "drive.config.list",
+    "drive.list",
+    "drive.upload",
+    "drive.download",
+    "fs.read",
+    "fs.write"
+  ],
+  "source": "official",
+  "source_url": "https://github.com/Bespertrijun/drivecat-official-plugins",
+  "entry": "main.RapidUploadPlugin",
+  "ui": {
+    "mode": "iframe",
+    "entry": "ui/index.html",
+    "hooks": [
+      {
+        "position": "file.context_menu",
+        "label": "创建 115 秒传分享",
+        "icon": "ShareSocialOutline",
+        "match": { "drive_type": "115", "multi": true },
+        "entry": "ui/share.html"
+      },
+      {
+        "position": "file.context_menu",
+        "label": "115 秒传导入到此目录",
+        "icon": "FlashOutline",
+        "match": { "drive_type": "115", "is_dir": true },
+        "entry": "ui/import.html"
+      }
+    ]
+  }
+}

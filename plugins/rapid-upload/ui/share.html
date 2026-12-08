@@ -1,0 +1,73 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>创建 115 秒传分享</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <div id="app">
+    <h2>创建 115 秒传分享</h2>
+    <div class="sel-list" id="sel-list">读取选中项…</div>
+
+    <div id="relay-setup" class="notice hidden">
+      还没有配置 Relay 地址。填写后会保存到插件设置：
+      <div class="inline" style="margin-top:6px"><input type="text" id="relay-input" placeholder="https://relay.example.com"><button class="btn" id="relay-save">保存</button></div>
+    </div>
+
+    <div id="form">
+      <label class="field" for="title">分享名称</label>
+      <input type="text" id="title" maxlength="200" placeholder="默认用选中的文件 / 目录名">
+      <div class="grid2">
+        <div>
+          <label class="field" for="password">提取码（可选，建议 6 位以上）</label>
+          <div class="inline"><input type="text" id="password" maxlength="64" autocomplete="off" placeholder="不填则无提取码"><button class="btn" id="pwd-random">随机</button></div>
+        </div>
+        <div>
+          <label class="field" for="ttl">有效期</label>
+          <select id="ttl">
+            <option value="86400">1 天</option>
+            <option value="604800" selected>7 天</option>
+            <option value="2592000">30 天</option>
+            <option value="0">长期（30 天无人使用自动清理）</option>
+          </select>
+        </div>
+      </div>
+      <label class="field" for="max-challenges">最多应答多少次校验（0 = 不限）</label>
+      <input type="number" id="max-challenges" min="0" value="0">
+      <p class="hint" style="margin-top:8px">分享期间本机的 DriveCat 需要保持运行：对方秒存时 115 会随机抽查文件片段，由这里在线计算应答。文件清单在本地加密，Relay 看不到文件名。</p>
+      <div class="row end">
+        <button class="btn" id="export-codes">导出为旧分享码</button>
+        <button class="btn primary" id="create">创建分享</button>
+      </div>
+    </div>
+    <div class="msg" id="msg"></div>
+
+    <div id="codes" class="hidden">
+      <label class="field">旧 115:// 分享码</label>
+      <textarea id="codes-text" rows="6" readonly class="mono"></textarea>
+      <div class="row"><button class="btn small" id="codes-copy">复制</button><span class="hint" id="codes-info"></span></div>
+    </div>
+
+    <div id="result" class="hidden">
+      <div class="card">
+        <div class="card-head"><span class="card-title" id="res-title"></span><span class="badge ok">已创建</span></div>
+        <div class="meta" id="res-meta"></div>
+        <label class="field">分享链接</label>
+        <div class="linkbox"><input type="text" id="res-link" readonly><button class="btn small" id="copy-link">复制链接</button></div>
+        <label class="field">分享码（dc115:// 紧凑格式）</label>
+        <div class="linkbox"><input type="text" id="res-code" readonly><button class="btn small" id="copy-code">复制</button></div>
+        <div id="res-pwd" class="meta"></div>
+        <div id="res-skipped" class="msg warn hidden"></div>
+      </div>
+      <div class="row end"><button class="btn primary" id="done">完成</button></div>
+    </div>
+
+  </div>
+
+  <script src="common.js"></script>
+  <script src="../_shared/sdk.js"></script>
+  <script src="share.js"></script>
+</body>
+</html>

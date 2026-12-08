@@ -1,0 +1,94 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>115 秒传</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <div id="app">
+    <div class="tabs" id="tabs">
+      <button class="tab active" data-tab="shares">我的分享</button>
+      <button class="tab" data-tab="receive">接收秒传</button>
+      <button class="tab" data-tab="codes">分享码</button>
+      <button class="tab" data-tab="settings">设置</button>
+    </div>
+
+    <!-- 我的分享 -->
+    <section class="panel active" id="panel-shares">
+      <div class="card-head">
+        <div style="flex:1">
+          <h2>我的分享</h2>
+          <p class="hint">在文件浏览器里右键 115 文件或目录（可多选）→「创建 115 秒传分享」。分享期间本机需保持运行，用来应答 115 的随机区间校验。</p>
+        </div>
+        <button class="btn small" id="shares-refresh">刷新</button>
+      </div>
+      <div class="msg" id="relay-status"></div>
+      <div id="relay-missing" class="notice hidden">还没有配置 Relay 地址，暂时不能创建分享。请到「设置」里填写。</div>
+      <div id="share-list"></div>
+    </section>
+
+    <!-- 接收秒传 -->
+    <section class="panel" id="panel-receive">
+      <h2>接收秒传</h2>
+      <p class="hint">粘贴对方给你的分享链接，解析后勾选要保存的文件，用你自己的 115 秒存（不下载、不上传数据）。</p>
+      <div id="receive-form"></div>
+      <h3>接收任务</h3>
+      <div id="task-list"></div>
+    </section>
+
+    <!-- 旧分享码 -->
+    <section class="panel" id="panel-codes">
+      <h2>旧 115:// 分享码</h2>
+      <p class="hint">格式：<span class="mono">115://名称|大小|SHA1[|preid]</span>，每行一条。旧分享码没有在线应答方：115 要求随机区间校验时只能失败，能秒传的比例取决于 115。</p>
+      <h3>导入</h3>
+      <div id="codes-import"></div>
+      <h3>导出</h3>
+      <div id="codes-export-picker"></div>
+      <div class="row"><button class="btn" id="codes-export-btn">导出勾选项</button><span class="hint">导出不需要 Relay，接收方用旧分享码导入</span></div>
+      <div class="msg" id="codes-export-msg"></div>
+      <div id="codes-export-result" class="hidden">
+        <textarea id="codes-export-text" rows="6" readonly class="mono"></textarea>
+        <div class="row"><button class="btn small" id="codes-export-copy">复制</button><span class="hint" id="codes-export-info"></span></div>
+      </div>
+    </section>
+
+    <!-- 设置 -->
+    <section class="panel" id="panel-settings">
+      <h2>设置</h2>
+      <div class="card">
+        <h3 style="margin-top:0">Relay 中转服务</h3>
+        <p class="hint">创建分享时把加密后的文件清单存到这里，并通过它转发校验请求。接收时链接里自带 Relay 地址；局域网内的自建 Relay 只有在这里配置后才允许连接。</p>
+        <label class="field" for="set-relay">Relay 地址</label>
+        <div class="inline"><input type="text" id="set-relay" placeholder="https://relay.example.com"><button class="btn" id="set-test">测试连接</button></div>
+      </div>
+      <div class="grid2">
+        <div class="card">
+          <h3 style="margin-top:0">分享方（应答校验）</h3>
+          <label class="field" for="set-pending">同时处理的校验请求上限</label>
+          <input type="number" id="set-pending" min="1" max="200">
+          <label class="field" for="set-minrange">最小校验区间（字节，到达文件末尾的区间除外）</label>
+          <input type="number" id="set-minrange" min="1" max="1048576">
+          <label class="field" for="set-ranges">单个文件每小时最多应答的不同区间数</label>
+          <input type="number" id="set-ranges" min="1" max="1000">
+        </div>
+        <div class="card">
+          <h3 style="margin-top:0">接收方（秒存）</h3>
+          <label class="field" for="set-conc">同时秒存的文件数</label>
+          <input type="number" id="set-conc" min="1" max="5">
+          <label class="field" for="set-interval">每个文件之间的间隔（毫秒）</label>
+          <input type="number" id="set-interval" min="0" max="60000">
+          <p class="hint" style="margin-top:8px">并发调高、间隔调低更快，但更容易触发 115 风控。</p>
+        </div>
+      </div>
+      <div class="row"><button class="btn primary" id="set-save">保存设置</button></div>
+      <div class="msg" id="set-msg"></div>
+    </section>
+  </div>
+
+  <script src="common.js"></script>
+  <script src="../_shared/sdk.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>

@@ -152,6 +152,52 @@ plugins/
 
 返回新目录 ID，失败返回 `None`。
 
+**`ensure_dir(parent_id, name) → str`**
+
+在 `parent_id` 下幂等确保存在名为 `name` 的子目录：已存在就复用，并发调用不会建出同名目录（适合按相对路径逐级还原目录树）。
+
+| 参数 | 类型 | 说明 |
+|------|------|------|
+| `parent_id` | `str` | 父目录 ID |
+| `name` | `str` | 单级目录名：非空，不含 `/` 与空字符，不是 `.` / `..` |
+
+返回目录 ID。`name` 非法抛 `ValueError`；凭证失效抛 `DriveAuthError`；其他失败抛异常；不支持的网盘抛 `NotImplementedError`（目前 115、Google Drive 支持）。
+
+**`rapid_upload(name, size, sha1, parent_id="0", *, sign_key="", sign_value="") → RapidUploadResult`**
+
+单步秒传：只凭 名称 + 大小 + SHA1 在 `parent_id` 下落盘，不传数据、不读本地文件。目前只有 115 支持。
+
+| 参数 | 类型 | 默认值 | 说明 |
+|------|------|--------|------|
+| `name` | `str` | — | 文件名（单级，规则同 `ensure_dir`） |
+| `size` | `int` | — | 文件大小（字节，非负） |
+| `sha1` | `str` | — | 整个文件的 SHA1（40 位十六进制，大小写均可） |
+| `parent_id` | `str` | `"0"` | 目标目录 ID |
+| `sign_key` | `str` | `""` | 二次校验：上一次返回的 `sign_key`；首次调用留空 |
+| `sign_value` | `str` | `""` | 二次校验：区间 `[range_start, range_end]` 的 SHA1；与 `sign_key` 同时提供 |
+
+**返回值：** `RapidUploadResult`，按 `status` 分流：
+
+| `status` | 含义 | 有用的字段 |
+|------|------|------|
+| `"success"` | 已落盘 | `file`（新文件的 `FileInfo`） |
+| `"challenge"` | 服务端要求二次校验：算出闭区间 `[range_start, range_end]` 的 SHA1，带 `sign_key` + `sign_value` 再调一次 | `sign_key`、`sign_check`（原始 `"start-end"`）、`range_start`、`range_end` |
+| `"unavailable"` | 服务端没有这个文件，只能真实上传 | `message` |
+| `"failed"` | 参数非法或服务端业务错误 | `code`、`message` |
+
+一次调用只走一步，是否继续、最多几轮由调用方决定。凭证失效抛 `DriveAuthError`；网络异常原样抛出；不支持秒传的网盘抛 `NotImplementedError`。旧版宿主没有这个方法（`DriveProxy` 抛 `PermissionError`），请据此提示用户升级。
+
+```python
+drive = await context.get_drive(drive_id)
+res = await drive.rapid_upload("a.mkv", size, sha1, parent_id)
+if res.status == "challenge":
+    sign_value = compute_sha1(res.range_start, res.range_end)  # 例如整文件区间直接用 sha1
+    res = await drive.rapid_upload("a.mkv", size, sha1, parent_id,
+                                   sign_key=res.sign_key, sign_value=sign_value)
+```
+
+> 插件不 `import app.*`：`DriveAuthError` 按类名识别（`type(exc).__name__ == "DriveAuthError"`）。
+
 ---
 
 #### `drive.download` — 下载
@@ -166,6 +212,26 @@ plugins/
 | `local_path` | `str` | 保存到的本地路径 |
 
 **返回值：** `bool` — `True` 成功，`False` 失败。
+
+**`hash_range(file_id, start, end, *, algorithm="sha1") → str`**
+
+计算文件闭区间 `[start, end]` 字节的哈希，返回小写十六进制（只读这一小段，不下载整个文件）。目前只有 115 支持。
+
+| 参数 | 类型 | 默认值 | 说明 |
+|------|------|--------|------|
+| `file_id` | `str` | — | 与 `download_file` 相同的下载标识：115 为 pickcode（`FileInfo.download_id`），不接受纯数字文件 ID |
+| `start` | `int` | — | 起始偏移（含） |
+| `end` | `int` | — | 结束偏移（含），要求 `0 <= start <= end`，区间长度不超过 1 MiB |
+| `algorithm` | `str` | `"sha1"` | 目前只支持 `"sha1"` |
+
+| 异常 | 含义 |
+|------|------|
+| `ValueError` | 参数非法（区间、算法、`file_id`） |
+| `DriveBusyError`（`TimeoutError` 子类） | 网盘暂时繁忙（如 10 秒内拿不到下载连接槽），稍后可重试；插件直接 `except TimeoutError` |
+| `DriveAuthError` | 凭证失效（按类名识别） |
+| `NotImplementedError` | 该网盘不支持 |
+
+宿主对它做了直链缓存、新取链限速（默认 1 次/秒）与区间结果缓存，但它**不是安全边界**：能调 `drive.download` 的插件本来就能下载整个文件。
 
 ---
 
@@ -735,7 +801,24 @@ db.close()
 | `ui.hooks[].position` | 挂载位置：`"file.context_menu"` (右键菜单)、`"dashboard.widget"` (仪表盘卡片) |
 | `ui.hooks[].label` | 菜单/按钮文字 |
 | `ui.hooks[].icon` | ionicons5 图标名，如 `"CreateOutline"` |
-| `ui.hooks[].match` | 过滤/分流条件。右键菜单用 `{"is_dir": true}` 过滤文件类型；仪表盘用 `{"card": "xxx"}` 区分多卡（见下文） |
+| `ui.hooks[].match` | 过滤/分流条件。右键菜单用 `{"is_dir": true}` 过滤文件类型；仪表盘用 `{"card": "xxx"}` 区分多卡（见下文）。右键菜单另有两个特殊键（见下表） |
+| `ui.hooks[].entry` | 可选，覆盖 `ui.entry`，让同一插件的不同菜单打开不同页面（如 `"ui/share.html"`） |
+
+**右键菜单 `match` 的特殊键：**
+
+| 键 | 取值 | 说明 |
+|------|------|------|
+| `drive_type` | 字符串或字符串数组，如 `"115"`、`["115", "google"]` | 只在当前网盘类型匹配时显示 |
+| `multi` | `true` | 允许多选时触发；此时其他文件属性条件（如 `is_dir`）要求**所有**选中项都满足。未声明 `multi` 的菜单多选时显示但置灰 |
+
+其余键与文件属性做等值匹配（如 `{"is_dir": true}`）。示例：
+
+```json
+"hooks": [
+  { "position": "file.context_menu", "label": "创建分享", "match": { "drive_type": "115", "multi": true }, "entry": "ui/share.html" },
+  { "position": "file.context_menu", "label": "导入到此目录", "match": { "drive_type": "115", "is_dir": true }, "entry": "ui/import.html" }
+]
+```
 
 #### 5.2 仪表盘多卡插件 (`dashboard.widget`)
 
@@ -812,12 +895,16 @@ DriveCat.onInit(function (ctx) {
     context: {                 // 业务上下文
       plugin_id: "abc123...",
       drive_id: 1,             // 当前网盘 ID
+      drive_type: "115",       // 当前网盘类型（右键菜单入口）
       parent_id: "0",          // 当前目录 ID
-      selected_file: {         // 选中的文件/目录（可能为 null）
+      selected_file: {         // 右键的那一项（可能为 null）
         id: "file_id",
         name: "文件名",
         is_dir: false,
-      }
+      },
+      selected_files: [        // 右键菜单入口：多选时为全部选中项，否则只有右键的那一项
+        { id: "file_id", name: "文件名", is_dir: false },
+      ]
     }
   }
 }

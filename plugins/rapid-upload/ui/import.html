@@ -1,0 +1,25 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>115 秒传导入</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <div id="app">
+    <h2>115 秒传导入到此目录</h2>
+    <div class="sel-list" id="target">读取目标目录…</div>
+    <div id="form"></div>
+    <div id="progress" class="hidden">
+      <div id="task"></div>
+      <p class="hint">关闭这个窗口不会中断任务，可在插件主页的「接收秒传」里查看进度。</p>
+      <div class="row end"><button class="btn primary" id="close">关闭</button></div>
+    </div>
+  </div>
+
+  <script src="common.js"></script>
+  <script src="../_shared/sdk.js"></script>
+  <script src="import.js"></script>
+</body>
+</html>
