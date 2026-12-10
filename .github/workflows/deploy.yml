@@ -2,6 +2,12 @@ name: Deploy to GitHub Pages
 
 on:
   push:
+    # main 也触发：一次 git push 带了 3 个以上 tag 时 GitHub 不会为这些 tag 产生 push 事件，
+    # tag 触发收不到；同一次推送里 main 的事件照常产生。所以发版时把 main 和 tag 一起推：
+    #   git push --atomic origin main rename/v1.2.0 notify/v1.0.3 ...
+    # build.py 只打包 tag，市场信息也取自最新 tag，main 上没打 tag 的改动不会上线。
+    # main 没有新提交、又要一次推 3 个以上 tag 时：分批推（每次最多 3 个），或在 Actions 页手动运行。
+    branches: [main]
     tags: ['*/v*']
   workflow_dispatch:
 
