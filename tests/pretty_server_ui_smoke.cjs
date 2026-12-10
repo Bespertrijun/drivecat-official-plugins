@@ -96,6 +96,36 @@ async function main () {
   await send('Page.navigate', { url: devrt + '/' })
   await waitFor(`d && d.querySelector('#overview .chip')`, 'overview')
 
+  // ── plugin token renewal: requests go through DriveCat.fetch, so a pushed host.token is used at once
+  // and a 401 asks DevRT for a new token and retries (DevRT itself never checks tokens) ──
+  await evaluate(`
+    w.__auth = [];
+    w.__realFetch = w.fetch;
+    w.fetch = function (url, init) {
+      w.__auth.push(new w.Headers((init && init.headers) || {}).get('Authorization'));
+      return w.__realFetch.apply(this, arguments);
+    };
+    w.postMessage({ protocol: 'drivecat.plugin.v1', type: 'host.token', payload: { token: 'renewed-1', expires_in: 1800 } }, '*');`)
+  await evaluate(H + `$('#btn-refresh').click()`)
+  await waitFor(`w.__auth.length >= 2`, 'refresh requests')
+  await sleep(300)
+  assert.deepEqual([...new Set(await evaluate(`return w.__auth`))], ['Bearer renewed-1'])
+  await evaluate(`
+    w.__auth = [];
+    let expired = true;
+    w.fetch = function (url, init) {
+      w.__auth.push(new w.Headers((init && init.headers) || {}).get('Authorization'));
+      if (expired) { expired = false; return Promise.resolve(new w.Response('{"detail":"expired"}', { status: 401 })) }
+      return w.__realFetch.apply(this, arguments);
+    };`)
+  await evaluate(H + `$('#btn-refresh').click()`)
+  await waitFor(`w.__auth.includes('Bearer devrt-token')`, 'retry with a renewed token')
+  await sleep(500)
+  const tokenLog = await evaluate(`return document.getElementById('devtools-log').textContent`)
+  assert.match(tokenLog, /plugin\.token\.request → host\.token/)
+  assert.doesNotMatch(tokenLog, /\[error\]/)  // no error toast: the 401 request was retried, not reported
+  await evaluate(`w.fetch = w.__realFetch`)
+
   // ── servers: add, test, libraries, validation ──
   await evaluate(H + `$('#btn-add-server').click()`)
   await waitFor(`d.querySelector('#server-form-slot form')`, 'server form')

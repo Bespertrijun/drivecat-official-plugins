@@ -5,24 +5,18 @@
 ;(function () {
   'use strict'
 
-  // ── API: own fetch so validation messages (detail) reach the user; token comes from host.init ──
-  let token = ''
-  window.addEventListener('message', function (e) {
-    if (e.data && e.data.protocol === 'drivecat.plugin.v1' && e.data.type === 'host.init') {
-      token = (e.data.payload && e.data.payload.token) || token
-    }
-  })
-
+  // ── API: DriveCat.fetch attaches the plugin token and renews it (the host pushes a new one before the
+  // 30-minute expiry; a 401 asks for one and retries once). We parse the response ourselves so validation
+  // messages (detail) reach the user. Never keep the token in a variable of our own: renewal replaces it.
   async function api (method, path, body) {
-    const ctx = DriveCat.getContext() || {}
-    const response = await fetch(location.origin + '/api/plugins/' + (ctx.plugin_id || '') + '/pretty-server' + path, {
+    const response = await DriveCat.fetch('/pretty-server' + path, {
       method: method,
-      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + token },
+      headers: { 'Content-Type': 'application/json' },
       body: body === undefined ? undefined : JSON.stringify(body),
     })
     let data = null
     try { data = await response.json() } catch (_) { data = null }
-    // The host's page token only works for this plugin and expires (30 minutes); it is not renewed while open.
+    // Still 401 after the SDK's renewal attempt: the DriveCat login itself is gone, or the host is too old to renew.
     if (response.status === 401) throw new Error('登录已失效，请关闭后重新打开本插件页面')
     if (!response.ok) {
       const detail = data && typeof data.detail === 'string' ? data.detail : ''
