@@ -307,8 +307,9 @@ def build():
 
         latest_version = all_versions[0]
         latest_tag = f"{plugin_id}/v{latest_version}"
-        # 市场显示的名称 / 描述 / 权限 / 图标取自最新 tag，而不是当前检出的提交：push 到 main 也会
-        # 触发部署，main 上还没打 tag 的改动不能提前出现在市场里（与 zip 包内容对不上）
+        # 市场显示的名称 / 描述 / 权限 / 图标取自本插件的最新 tag，而不是当前检出的提交：
+        # 触发构建的是别的插件的 tag 时，检出的提交上本插件可能有还没打 tag 的改动，
+        # 不能提前出现在市场里（与 zip 包内容对不上）
         tagged_manifest = _git_show(f"{latest_tag}:plugins/{plugin_id}/manifest.json")
         if tagged_manifest is not None:
             manifest = json.loads(tagged_manifest)

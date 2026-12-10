@@ -1147,8 +1147,8 @@ git tag rename/v1.0.0
 # 发布 1.1.0
 git tag rename/v1.1.0
 
-# 和 main 一起推送（会自动触发 CI 构建和部署）
-git push --atomic origin main rename/v1.1.0
+# 推送 tag（会自动触发 CI 构建和部署；一次最多 3 个 tag）
+git push origin rename/v1.1.0
 ```
 
 | 操作 | Tag | 构建版本 |
@@ -1163,26 +1163,27 @@ git push --atomic origin main rename/v1.1.0
 
 ### CI 触发机制
 
-GitHub Actions 在以下两种情况触发构建和部署：
+GitHub Actions 只在以下两种情况构建和部署（push 到 `main` **不会**触发）：
 
 | 触发条件 | 场景 |
 |---------|------|
-| push 到 `main` 分支 | 重建所有已有 tag 的插件（如 build.py 本身改了）；main 和新 tag 一起推送时由它发布 |
 | push 符合 `*/v*` 的 tag | 新插件/新版本发布，立即上线 |
+| Actions 页面手动运行 | 重建所有已有 tag 的插件（如 build.py 本身改了），或补发漏触发的 tag |
 
-每次构建都从**全部 tag** 重新打包，只发布打了 tag 的版本；市场显示的名称、描述、权限和图标也取自各插件的最新 tag，main 上还没打 tag 的改动不会提前上线。
+每次构建都从**全部 tag** 重新打包，只发布打了 tag 的版本；市场显示的名称、描述、权限和图标也取自各插件的最新 tag，其它插件还没打 tag 的改动不会提前上线。
 
-> **一次推送超过 3 个 tag 时 GitHub 不会为这些 tag 触发 workflow。** 所以发版时把 main 和 tag 放在同一次推送里（main 的推送事件照常触发）。如果 main 没有新提交、又要一次推 3 个以上 tag，就分批推（每次最多 3 个），或在 Actions 页面手动运行 Deploy to GitHub Pages。
+> **一次推送最多带 3 个 tag。** 超过 3 个时 GitHub 不会为这些 tag 产生推送事件，workflow 一次都不会运行。多个插件一起发版就分批推（每批最多 3 个）；漏了可以在 Actions 页面手动运行 Deploy to GitHub Pages。
 
 **发布的完整流程：**
 
 ```bash
-# 1. 开发完成，提交到 main
+# 1. 开发完成，提交并推送 main
+git push origin main
 # 2. 打 tag（可以同时打多个插件）
 git tag dashboard-stats/v1.0.0
 git tag notify/v1.0.3
-# 3. main 和 tag 一起推送 → CI 自动构建部署
-git push --atomic origin main dashboard-stats/v1.0.0 notify/v1.0.3
+# 3. 推送 tag → CI 自动构建部署（每次最多 3 个，多了分批推）
+git push origin dashboard-stats/v1.0.0 notify/v1.0.3
 ```
 
 ### Changelog 自动生成
