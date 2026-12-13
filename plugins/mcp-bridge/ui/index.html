@@ -1,0 +1,126 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>MCP 桥接</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <main id="app">
+    <header class="page-header">
+      <h1>MCP 桥接</h1>
+      <p class="hint">让 AI Agent（Claude Code、Codex、Paseo 等）通过 MCP 查询和操作 DriveCat，并在出错、同步完成时唤醒常驻 Agent。外部程序用下面生成的密钥访问，权限按密钥分级。</p>
+    </header>
+
+    <div id="warnings" role="alert"></div>
+
+    <section class="card" aria-labelledby="conn-title">
+      <div class="card-head"><h2 id="conn-title">连接地址</h2></div>
+      <div class="card-body">
+        <div class="control-group">
+          <label for="mcp-url">MCP 地址（Streamable HTTP）</label>
+          <div class="copy-row">
+            <input id="mcp-url" type="text" readonly spellcheck="false">
+            <button class="btn btn-secondary" type="button" data-copy="mcp-url">复制</button>
+          </div>
+        </div>
+        <div class="control-group">
+          <label for="base-url">REST / 事件接口前缀</label>
+          <div class="copy-row">
+            <input id="base-url" type="text" readonly spellcheck="false">
+            <button class="btn btn-secondary" type="button" data-copy="base-url">复制</button>
+          </div>
+          <p class="field-hint">地址取自你当前打开 DriveCat 的网址。Agent 不在这台机器上时，请换成 Agent 能访问到的地址；经公网访问务必用 HTTPS（密钥放在请求头里明文传输）。</p>
+        </div>
+      </div>
+    </section>
+
+    <section class="card" aria-labelledby="keys-title">
+      <div class="card-head"><h2 id="keys-title">访问密钥</h2></div>
+      <div class="card-body">
+        <div id="key-list" class="key-list">加载中…</div>
+
+        <form id="new-key-form" class="new-key" novalidate>
+          <h3>新建密钥</h3>
+          <div class="control-group">
+            <label for="new-key-name">名称</label>
+            <input id="new-key-name" type="text" maxlength="40" placeholder="例如 Paseo 常驻 Agent" autocomplete="off">
+          </div>
+          <fieldset class="tiers" id="new-key-tiers">
+            <legend>权限</legend>
+          </fieldset>
+          <label class="switch-label"><input type="checkbox" id="new-key-events" checked><span>允许读取事件流（用于唤醒 Agent）</span></label>
+          <div class="footer-actions">
+            <button class="btn btn-primary" id="btn-create-key" type="submit">生成密钥</button>
+          </div>
+        </form>
+
+        <div id="secret-box" class="secret-box" hidden>
+          <p class="secret-title">新密钥（只显示这一次，关闭或刷新页面后无法再查看）</p>
+          <div class="copy-row">
+            <input id="secret-value" type="text" readonly spellcheck="false">
+            <button class="btn btn-secondary" type="button" data-copy="secret-value">复制</button>
+          </div>
+          <button class="btn btn-link" id="btn-hide-secret" type="button">我已保存，隐藏</button>
+        </div>
+      </div>
+    </section>
+
+    <section class="card" aria-labelledby="usage-title">
+      <div class="card-head"><h2 id="usage-title">接入示例</h2></div>
+      <div class="card-body">
+        <p class="hint">未生成新密钥时示例里显示占位符 <code>&lt;你的密钥&gt;</code>，请替换成保存好的密钥。</p>
+        <h3>Paseo（DriveCat 插件）</h3>
+        <p class="hint">在 Paseo 的 DriveCat 插件设置里填入下面两项，插件会给常驻 Agent 注入 MCP 并长轮询事件。</p>
+        <pre id="ex-paseo"></pre>
+        <h3>Claude Code</h3>
+        <pre id="ex-claude"></pre>
+        <h3>其他 MCP 客户端（JSON 配置）</h3>
+        <pre id="ex-json"></pre>
+        <h3>curl 自检</h3>
+        <pre id="ex-curl"></pre>
+      </div>
+    </section>
+
+    <section class="card" aria-labelledby="events-title">
+      <div class="card-head">
+        <h2 id="events-title">事件记录</h2>
+        <button class="btn btn-secondary" id="btn-save-events" type="button">保存开关</button>
+      </div>
+      <div class="card-body">
+        <p class="hint">勾选的事件会被记录（最多保留 2000 条）供 Agent 长轮询；标注「唤醒」的事件会让 Paseo 叫醒常驻 Agent。</p>
+        <div id="event-toggles" class="event-toggles"></div>
+        <p id="event-status" class="status" role="status"></p>
+      </div>
+    </section>
+
+    <section class="card" aria-labelledby="recent-title">
+      <div class="card-head">
+        <h2 id="recent-title">最近事件</h2>
+        <button class="btn btn-secondary" id="btn-refresh-events" type="button">刷新</button>
+      </div>
+      <div class="card-body"><div id="recent-events" class="log-list">加载中…</div></div>
+    </section>
+
+    <section class="card" aria-labelledby="audit-title">
+      <div class="card-head">
+        <h2 id="audit-title">调用记录</h2>
+        <button class="btn btn-secondary" id="btn-refresh-audit" type="button">刷新</button>
+      </div>
+      <div class="card-body">
+        <p class="hint">本次启动以来最近 300 次工具调用（参数已脱敏）。完整记录在 DriveCat 日志页，模块名为本插件。</p>
+        <div id="audit-list" class="log-list">加载中…</div>
+      </div>
+    </section>
+
+    <section class="card" aria-labelledby="tools-title">
+      <div class="card-head"><h2 id="tools-title">工具一览</h2></div>
+      <div class="card-body"><div id="tool-list"></div></div>
+    </section>
+  </main>
+
+  <script src="../_shared/sdk.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>

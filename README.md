@@ -19,6 +19,8 @@ plugins/
       app.js             ← 交互逻辑（选文件 / 配规则 / SSE 执行）
   qb-cleanup/            ← Watcher 关联任务成功并通过安静期后清理 qB 种子，支持持久化重试
   onestrm/               ← OneStrm 自动工具：115 监控上传成功后通知扫描，支持目录合并和持久化重试
+  mcp-bridge/            ← MCP 桥接：把 DriveCat 查询 / 控制能力以 MCP + REST 暴露给 AI Agent，事件流供 Paseo 唤醒
+    PROTOCOL.md          ← 对外协议（/v1/mcp、/v1/tools、/v1/events 长轮询）
   notify/                ← 示例：事件通知系统（Telegram，可扩展多渠道）
     manifest.json        ← 监听 after_upload/after_transfer/after_folder_transfer/after_sync/on_error/on_startup
     main.py              ← 入口：注册钩子 + /notify 配置/测试路由
@@ -110,6 +112,21 @@ plugins/
 
 **返回值：** `dict` — 包含 `used`（已用字节）、`total`（总容量字节）等字段。
 
+以下三个需要宿主 `api_version >= 2`（用 `"drive.list_files_page"` 等 capability 探测，见 §4「能力探测」）：
+
+**`list_files_page(parent_id="0", page_token=None, limit=100, order_by="name", order_dir="asc") → ListResult`**
+
+分页列目录。`order_by` 取 `name` / `size` / `modified_at`，`order_dir` 取 `asc` / `desc`。
+返回 `ListResult`：`files`（`List[FileInfo]`）+ `next_page_token`（`None` 表示没有下一页，否则原样传回 `page_token`）。
+
+**`search_files(keyword) → List[FileInfo]`**
+
+全盘按文件名搜索；结果的 `FileInfo.location` 为所在父目录名。不支持搜索的网盘返回空列表。
+
+**`get_ancestors(folder_id) → List[dict]`**
+
+从根到 `folder_id` 的祖先链 `[{id, name}, ...]`（**含** `folder_id` 自身）；根目录 `"0"` 返回 `[]`。拼目录完整路径、判断"移进自己子目录"时用。
+
 ---
 
 #### `drive.rename` — 重命名
@@ -124,6 +141,15 @@ plugins/
 | `new_name` | `str` | 新名称 |
 
 **返回值：** `bool` — `True` 成功，`False` 失败。
+
+---
+
+#### `drive.move` — 移动（宿主 `api_version >= 2`）
+
+**`move(file_id, new_parent_id) → bool`**
+
+把文件 / 目录移动到另一个目录（同一网盘内）。`True` 成功，`False` 失败。目标是自己或自己的子目录时由调用方先用
+`get_ancestors` 检查。
 
 ---
 
@@ -298,6 +324,32 @@ for d in drives:
 ```
 
 > **安全说明**：此方法仅返回 id/name/drive_type/is_active 四个字段，不暴露任何凭证信息。
+
+---
+
+#### 宿主能力权限（`context` 上的 async 方法，宿主 `api_version >= 2`）
+
+这些权限不作用于 `DriveProxy`，而是开放 `context` 上的方法。全部是 `async`，返回纯 JSON（时间为 ISO 字符串），不含任何凭证。
+异常约定：缺权限 / context 已吊销 → `PermissionError`；不存在 → `LookupError`；参数或状态不对 → `ValueError`；
+服务未就绪 / 凭证失效 → `RuntimeError`。写操作宿主会记一条 `[PluginAPI]` 审计日志。
+
+| 权限 | 方法 | capability |
+|------|------|-----------|
+| `drive.status.read` | `get_drives_health(probe=False)` → `{"<id>": {id, name, drive_type, is_active, status, message, since}}`，status：ok / auth_expired / error / disabled / unknown | `drives.health` |
+| | `get_daily_quota_usage()` → `{"<id>": {..., date, used_bytes, limit_bytes, remaining_bytes, exhausted}}`（limit 为 None 表示不限额） | `drives.daily_quota` |
+| | `list_balance_rules()` → `[{id, name, strategy, is_enabled, members: [{drive_id, drive_name, weight, is_enabled}]}]` | `balance_rules.list` |
+| `log.read` | `query_logs(level, module, keyword, start_time, end_time, limit=100, cursor)` → `{items, has_more, next_cursor, truncated, error}`（最多 500 条，旧→新，已脱敏；时间格式 `YYYY-MM-DD HH:MM:SS`）；`list_log_modules()` | `logs.query` |
+| `task.read` | `get_active_progress()` → 进行中任务实时进度 | `tasks.progress` |
+| | `list_activity(type, status, keyword, limit=50, cursor)` → `{items, next_cursor, status_counts}`（新→旧，limit ≤ 200）；`list_batch_items(batch_id, status, keyword, offset, limit)` → `{items, total}` | `tasks.activity` |
+| `task.cancel` | `cancel_task(item_id)`（`upload-N` / `transfer-N` / `batch-N`）→ `{id, status}` | `tasks.cancel` |
+| `task.retry` | `retry_task(item_id)`（只重试 failed 的 `upload-N` / `transfer-N`）→ `{id, status: "quota_pending"}`；`retry_batch_failed(batch_id)` → `{batch_id, retried_count, retried, skipped_count, skipped}`。会拒绝的情况（单条抛 `ValueError`，批次里的计入 `skipped`）：同一文件已有进行中的任务（转存按源盘 + 源路径 + 目标目录 + 目标盘 / 均衡组判断，信息为「同一文件已有进行中的任务 transfer-N」）；上传的本地文件已变化（大小或修改时间与记录不同），或旧记录没有修改时间 | `tasks.retry` |
+| `transfer.create` | `create_transfer(source_drive_id, target_drive_id, source_path, target_path="/", prefer_server_side_copy=False)` → `{id: "transfer-N", task_id, status, filename, file_size, source_path, target_path, origin_label}`（单文件，路径为网盘绝对路径；源 / 目标网盘不存在抛 `LookupError`，源文件不存在 `LookupError`、源路径是目录 `ValueError`） | `transfer.create` |
+| `sync.run` | `list_sync_rules()`（含 `sync_direction` one_way / mirror / bidirectional、`running`）；`trigger_sync(rule_id, allow_disabled=False)` → `{rule_id, status: started / already_running, batch_id}`（同一规则同一时间只跑一轮，定时 / 网页 / 插件共用；`batch_id` 只作关联参考，可能为 None、是已结束的那一轮或紧接着的下一轮，确认是否在跑请看 `list_sync_rules` 的 `running` 和任务列表） | `sync.rules` |
+| `watcher.toggle` | `get_watcher_status()`；`list_watch_rules()`（含 `post_action` keep / delete / move、`delete_excluded`、`existing_files_policy`、`targets`）；`set_watch_rule_enabled(rule_id, enabled)` → `{rule_id, is_enabled, changed, active}`（`active` 为监控是否真的在运行：启用后为 false 说明没能启动，如本地目录不可用；已启用但没在运行时再启用一次会重试启动）。停用调用返回后不再删除被排除的文件；还没建成任务的待上传文件被丢弃，已建成的任务（pending / quota_pending）照常执行，不想传用 `cancel_task` | `watcher.rules` |
+| `scheduler.control` | `list_jobs()`（`kind` builtin / custom / sync / plugin / other，`controllable`）；`pause_job` / `resume_job` / `trigger_job(job_id)` → `{id, kind, action, ok, requested_at}`（只能控制 builtin / custom，其他类型抛 `PermissionError`；不存在抛 `LookupError`；`trigger_job` 遇到已暂停的任务抛 `ValueError`，先 `resume_job`） | `scheduler.jobs` |
+
+> 安全边界：不能新建 / 编辑 / 删除监控规则、同步规则、自定义任务，也拿不到自定义任务的代码。启用监控规则会按规则配置处理本地文件
+> （`post_action` 为 delete / move 时上传后删除 / 移动本地文件），调用前请先 `list_watch_rules` 确认。
 
 ---
 
@@ -624,7 +676,7 @@ from app.plugin.base import HookContext, PluginContext, PluginInterface, PluginM
 | 方法 | 签名 | 说明 |
 |------|------|------|
 | `get_meta` | `() → PluginMeta` | 返回插件元信息 |
-| `on_load` | `(context: PluginContext) → None` | 插件启用时调用，在此注册钩子和路由 |
+| `on_load` | `(context: PluginContext) → None` | 插件启用时调用，在此注册钩子和路由。抛异常或被取消时，已注册的事件订阅、钩子、路由、定时任务都会撤掉，context 作废（不会调 `on_unload`，自己打开的文件 / 连接要在 `on_load` 里自行清理）；下次启用会从磁盘重新导入插件 |
 | `on_unload` | `() → None` | 插件禁用/卸载时调用，清理自身资源 |
 
 ```python
@@ -716,6 +768,48 @@ handler 在宿主的独立进程池里执行（插件出错或卡住不会拖垮
 | `on_error` | 失败 / 错误发生，`data["source"]` 区分来源（见下） | 无 |
 
 > `after_*` 只代表成功，失败一律走 `on_error`，`data["source"]` 取值：`upload`（上传失败）、`transfer`（单个转存失败）、`folder_transfer`（文件夹转存有文件失败）、`sync_run`（同步一轮有文件失败，或中途出错时 `aborted=True`）、`sync`（同步扫描失败 / 中途出错）、`drive_auth`（网盘凭证失效）；`data["message"]` 为错误说明。`after_transfer` / `after_folder_transfer` / `after_sync` / `on_error` 在后台逐条分发，不阻塞业务流程。
+
+#### 能力探测 — context.api_version / context.capabilities
+
+```python
+caps = getattr(context, "capabilities", frozenset())   # 旧版宿主没有这两个属性
+if "events" in caps:
+    ...
+version = getattr(context, "api_version", 1)            # 当前为 2
+```
+
+capability 全集：`public_router`、`events`、`context_revocation`、`drive.list_files_page`、`drive.search_files`、
+`drive.get_ancestors`、`drive.move`、`drives.health`、`drives.daily_quota`、`balance_rules.list`、`logs.query`、
+`tasks.progress`、`tasks.activity`、`tasks.cancel`、`tasks.retry`、`transfer.create`、`sync.rules`、`watcher.rules`、
+`scheduler.jobs`、`uninstall_purges_data`（卸载插件时宿主一并删除 `plugin_data/<插件ID>/`）。
+建议缺能力时降级（隐藏对应功能、页面提示升级），不要直接报错。
+
+**context 吊销**（`context_revocation`）：插件禁用 / 卸载后，宿主依次调用 `on_unload` → 注销钩子 → 摘路由 → 吊销 context。
+吊销后 context 的能力方法和已拿到的 `DriveProxy` 一律抛 `PermissionError`，事件订阅全部退订（`context.revoked` 为 `True`）。
+
+#### context.events — 主进程事件总线（`events`）
+
+事后只读的通知可以直接在主进程订阅，不受钩子"可 pickle 模块级函数、连续失败 3 次自动禁用"的限制：
+
+```python
+async def on_error(event):
+    # event = {"name", "ts"（UTC ISO）, "seq"（进程内递增）, "dropped"（本插件累计因队列满丢弃的条数）, "data"}
+    ...
+
+unsubscribe = context.events.subscribe("on_error", on_error)   # 返回退订函数
+```
+
+| 事件 | 订阅所需权限（任一） |
+|------|------|
+| `after_upload` / `after_transfer` / `after_folder_transfer` | `drive.upload` 或 `task.read` |
+| `after_sync` | `drive.sync` 或 `task.read` |
+| `on_error` / `on_startup` / `on_shutdown` | 无 |
+
+- `data` 与同名钩子相同（见上表），每个 handler 拿一份深拷贝。
+- `async` handler 在主事件循环上执行（不要做阻塞 IO，用 `asyncio.to_thread`）；普通函数每次在一个临时守护线程里执行（同一插件的事件依次处理，不并发）。
+- 每个插件一个有界队列（1000 条，满了丢最旧的并累加 `dropped`；`dropped` 比上一条大说明中间丢过事件）；单条处理最长 30 秒——普通函数返回协程时，线程执行和等协程共用这 30 秒。
+- 超时的普通函数线程没法强行结束：每个插件最多容忍 2 个超时后仍没返回的线程，到上限后跳过该插件的普通函数 handler 并记日志（计数停用再启用也不清零）；起不了新线程时这条事件跳过。
+- 宿主启动时就把总线绑定到主事件循环：在 `on_load` 里从工作线程或临时事件循环订阅也可以；`on_startup` 只在宿主启动加载插件后发一次。
 
 #### context.list_drives() — 枚举网盘配置
 
@@ -1102,9 +1196,12 @@ python devrt/server.py plugins/rename
 
 | 能力 | 说明 |
 |------|------|
-| Mock Drive | 内存虚拟文件系统，含动漫/电影示例文件 |
+| Mock Drive | 内存虚拟文件系统，含动漫/电影示例文件；每个示例网盘各一份，在一个盘上改名 / 删除不影响其他盘 |
 | FileProxy | 真实文件 I/O 沙箱（`devrt_data/{plugin_id}/`） |
-| 路由注册 | 插件的 FastAPI 路由正常挂载 |
+| 路由注册 | 插件的 FastAPI 路由正常挂载（没有登录层，`public=True` 不起作用） |
+| DriveProxy | 与宿主相同的权限映射；Mock Drive 支持分页 / 搜索 / 祖先链 / 移动 / 删除 / `ensure_dir` |
+| 宿主能力方法 | `api_version = 2`、完整 `capabilities`；网盘健康、配额、日志、任务、同步 / 监控规则、定时任务等返回 `devrt/mock_host.py` 的示例数据 |
+| 事件总线 | `context.events` 与宿主语义一致；启动时发 `on_startup`、退出时发 `on_shutdown`；`POST /devrt/events/{name}`（body 为 data）手动发事件；`trigger_sync` / `create_transfer` 约 1 秒后自动发 `after_sync` / `after_transfer` |
 | SSE 流式 | 支持 `StreamingResponse` |
 | iframe 协议 | 完整的 `host.init` / `plugin.toast` / `plugin.resize` / `plugin.close` |
 | DevTools 浮层 | 可切换显隐，桌面右侧固定面板、移动端底部抽屉，不挤压 iframe 空间 |

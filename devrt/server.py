@@ -12,6 +12,7 @@ Plugin Dev Runtime — 主入口。
 """
 
 import argparse
+import asyncio
 import io
 import os
 import importlib.util
@@ -122,6 +123,7 @@ def create_app(plugin_dir: Path) -> FastAPI:
     drives_mod.__path__ = []
     drives_base_mod = types.ModuleType("app.drives.base")
     drives_base_mod.FileInfo = stubs.FileInfo
+    drives_base_mod.ListResult = stubs.ListResult
     sys.modules["app.drives"] = drives_mod
     sys.modules["app.drives.base"] = drives_base_mod
 
@@ -178,6 +180,8 @@ def create_app(plugin_dir: Path) -> FastAPI:
         drives=mock_drives_list,
         db_store=mock_db_store,
     )
+    # trigger_sync / create_transfer 之后约 1 秒发一条 after_sync / after_transfer，方便看事件链路
+    context.host.simulate_events = True
 
     # ── 动态加载插件 main.py ──
     main_py = plugin_dir / "main.py"
@@ -214,10 +218,23 @@ def create_app(plugin_dir: Path) -> FastAPI:
     # ── startup 事件：异步调用 on_load ──
     @app.on_event("startup")
     async def _mount_plugin():
+        context.event_bus.bind_loop(asyncio.get_running_loop())  # 宿主在 load_all 一开始就绑定
         await plugin_instance.on_load(context)
         print(f"  ✓ Plugin loaded, routes mounted")
         for r in context._registered_routers:
             print(f"    → {r}")
+        context.event_bus.publish("on_startup", {"version": "devrt"})  # 宿主在 load_all 末尾发一次
+
+    # ── shutdown：与宿主一致，先发 on_shutdown（最多等 5 秒），再 on_unload、吊销 context ──
+    @app.on_event("shutdown")
+    async def _unload_plugin():
+        try:
+            await context.event_bus.emit("on_shutdown", {})
+            await plugin_instance.on_unload()
+        except Exception as exc:
+            print(f"  ✗ on_unload failed: {exc!r}")
+        finally:
+            context.revoke()
 
     # ── DevRT 自身路由 ──
 
@@ -243,8 +260,26 @@ def create_app(plugin_dir: Path) -> FastAPI:
     @app.get("/api/drives/{drive_id}/files")
     async def list_files(drive_id: int, parent_id: str = "0"):
         return JSONResponse(content={
-            "files": mock_drive.to_dict_list(parent_id)
+            "files": context.drive_fs(drive_id).to_dict_list(parent_id)
         })
+
+    # 手动发一条主进程事件（context.events 订阅方会收到），body 即事件 data
+    # 例：curl -X POST localhost:9000/devrt/events/on_error -H 'content-type: application/json' \
+    #       -d '{"source":"sync","error":"同步失败: 目标盘凭证失效","batch_id":3}'
+    @app.post("/devrt/events/{event_name}")
+    async def publish_event(event_name: str, request: Request):
+        if event_name not in stubs.EVENT_PERMISSIONS:
+            return JSONResponse(status_code=400, content={"detail": f"不支持的事件: {event_name}",
+                                                          "supported": sorted(stubs.EVENT_PERMISSIONS)})
+        try:
+            body = await request.json()
+        except Exception:
+            body = {}
+        if not isinstance(body, dict):
+            return JSONResponse(status_code=400, content={"detail": "body 必须是 JSON 对象"})
+        subscribed = context.event_bus.has_subscribers(event_name)
+        await context.event_bus.emit(event_name, body)
+        return {"ok": True, "event": event_name, "delivered": subscribed}
 
     # 插件 UI 静态文件
     @app.get("/devrt/plugin-ui/{file_path:path}")
