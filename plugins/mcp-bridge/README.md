@@ -11,7 +11,8 @@
 1. 在 DriveCat 插件市场安装并启用「MCP 桥接」，打开插件页面。
 2. 「新建密钥」：起个名字，勾选权限（默认只读），点「生成密钥」。**明文只显示这一次**，立即复制保存。
 3. 按页面「接入示例」配置客户端：
-   - Paseo：在 DriveCat 插件设置里填 DriveCat 地址和密钥；
+   - Paseo：先装 Paseo 的 DriveCat 插件（`paseo plugin add git:Bespertrijun/paseo-drivecat`，
+     说明见 <https://github.com/Bespertrijun/paseo-drivecat>），再在 Paseo 设置的「DriveCat」页面填 DriveCat 地址和密钥；
    - Claude Code：`claude mcp add --transport http drivecat <MCP 地址> --header "Authorization: Bearer <密钥>"`；
    - 其他客户端：`{"type": "http", "url": "<MCP 地址>", "headers": {"Authorization": "Bearer <密钥>"}}`。
 4. `curl -H "Authorization: Bearer <密钥>" <接口前缀>/ping` 返回 `ok: true` 即连通。
