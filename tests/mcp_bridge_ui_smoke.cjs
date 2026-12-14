@@ -137,6 +137,7 @@ async function until(expression) {
   assert.match(await evaluate(`document.querySelector('#key-list .key-name').textContent`), /<img/)
   assert.match(await evaluate(`document.getElementById('recent-events').textContent`), /唤醒[\s\S]*AI 发起/)
   assert.match(await evaluate(`document.getElementById('audit-list').textContent`), /待确认/)
+  assert.match(await evaluate(`document.getElementById('ex-paseo-install').textContent`), /paseo plugin add git:Bespertrijun\/paseo-drivecat/)
   assert.match(await evaluate(`document.getElementById('ex-claude').textContent`), /<你的密钥>/)
   assert.match(await evaluate(`document.getElementById('tool-list').textContent`), /需人工批准[\s\S]*/)
   assert.match(await evaluate(`document.getElementById('tool-list').textContent`), /当前 DriveCat 不支持/)

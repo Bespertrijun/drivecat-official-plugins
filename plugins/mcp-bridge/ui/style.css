@@ -38,6 +38,7 @@ h3 { margin: 16px 0 6px; font-size: 13px; color: var(--dc-text-secondary); }
 h3:first-child { margin-top: 0; }
 
 code, pre { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; }
+.hint code { overflow-wrap: anywhere; }
 pre {
   margin: 0 0 8px;
   padding: 10px 12px;
