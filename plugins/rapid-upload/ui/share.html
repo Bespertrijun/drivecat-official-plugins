@@ -3,67 +3,132 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>创建 115 秒传分享</title>
+  <title>115 秒传：分享 / 发布到群组</title>
   <link rel="stylesheet" href="style.css">
+  <style>
+    .mode-switch { display: flex; gap: 6px; margin: 4px 0 10px; }
+    .mode-switch .btn { flex: 1; }
+    .group-pick { max-height: 220px; overflow-y: auto; border: 1px solid var(--border, #ddd); border-radius: 6px; padding: 4px 8px; }
+    .group-pick label { display: flex; align-items: center; gap: 8px; padding: 5px 0; cursor: pointer; }
+    .group-pick label.disabled { opacity: .5; cursor: not-allowed; }
+    .group-pick .g-name { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .group-pick .g-meta { font-size: 12px; opacity: .7; }
+    .check { display: flex; align-items: center; gap: 8px; margin-top: 10px; }
+    .check.disabled { opacity: .55; }
+    .res-row { display: flex; align-items: center; gap: 8px; padding: 6px 0; border-bottom: 1px dashed var(--border, #eee); }
+    .res-row:last-child { border-bottom: 0; }
+    .res-row .g-name { flex: 1; }
+  </style>
 </head>
 <body>
   <div id="app">
-    <h2>创建 115 秒传分享</h2>
+    <h2 id="page-title">创建 115 秒传分享</h2>
     <div class="sel-list" id="sel-list">读取选中项…</div>
 
-    <div id="relay-setup" class="notice hidden">
-      还没有配置 Relay 地址。Relay 需要自己部署，部署方法见 github.com/Bespertrijun/drivecat-115-relay。填写后会保存到插件设置：
-      <div class="inline" style="margin-top:6px"><input type="text" id="relay-input" placeholder="https://relay.example.com"><button class="btn" id="relay-save">保存</button></div>
+    <!-- 模式切换：普通链接 / 发布到群组（可多选） -->
+    <div class="mode-switch" id="mode-switch">
+      <button class="btn primary" id="mode-link" data-mode="link">生成普通链接</button>
+      <button class="btn" id="mode-group" data-mode="group">发布到群组</button>
     </div>
 
-    <div id="form">
-      <label class="field" for="title">分享名称</label>
-      <input type="text" id="title" maxlength="200" placeholder="默认用选中的文件 / 目录名">
-      <div class="grid2">
-        <div>
-          <label class="field" for="password">提取码（可选，建议 6 位以上）</label>
-          <div class="inline"><input type="text" id="password" maxlength="64" autocomplete="off" placeholder="不填则无提取码"><button class="btn" id="pwd-random">随机</button></div>
+    <!-- ── 普通链接模式（原有流程，元素 id 保持不变） ── -->
+    <div id="link-mode">
+      <div id="relay-setup" class="notice hidden">
+        还没有配置 Relay 地址。Relay 需要自己部署，部署方法见 github.com/Bespertrijun/drivecat-115-relay。填写后会保存到插件设置：
+        <div class="inline" style="margin-top:6px"><input type="text" id="relay-input" placeholder="https://relay.example.com"><button class="btn" id="relay-save">保存</button></div>
+      </div>
+
+      <div id="form">
+        <label class="field" for="title">分享名称</label>
+        <input type="text" id="title" maxlength="200" placeholder="默认用选中的文件 / 目录名">
+        <div class="grid2">
+          <div>
+            <label class="field" for="password">提取码（可选，建议 6 位以上）</label>
+            <div class="inline"><input type="text" id="password" maxlength="64" autocomplete="off" placeholder="不填则无提取码"><button class="btn" id="pwd-random">随机</button></div>
+          </div>
+          <div>
+            <label class="field" for="ttl">有效期</label>
+            <select id="ttl">
+              <option value="86400">1 天</option>
+              <option value="604800" selected>7 天</option>
+              <option value="2592000">30 天</option>
+              <option value="0">长期（30 天无人使用自动清理）</option>
+            </select>
+          </div>
         </div>
-        <div>
-          <label class="field" for="ttl">有效期</label>
-          <select id="ttl">
-            <option value="86400">1 天</option>
-            <option value="604800" selected>7 天</option>
-            <option value="2592000">30 天</option>
-            <option value="0">长期（30 天无人使用自动清理）</option>
-          </select>
+        <label class="field" for="max-challenges">最多应答多少次校验（0 = 不限）</label>
+        <input type="number" id="max-challenges" min="0" value="0">
+        <p class="hint" style="margin-top:8px">分享期间本机的 DriveCat 需要保持运行：对方秒存时 115 会随机抽查文件片段，由这里在线计算应答。文件清单在本地加密，Relay 看不到文件名。</p>
+        <div class="row end">
+          <button class="btn" id="export-codes">导出为旧分享码</button>
+          <button class="btn primary" id="create">创建分享</button>
         </div>
       </div>
-      <label class="field" for="max-challenges">最多应答多少次校验（0 = 不限）</label>
-      <input type="number" id="max-challenges" min="0" value="0">
-      <p class="hint" style="margin-top:8px">分享期间本机的 DriveCat 需要保持运行：对方秒存时 115 会随机抽查文件片段，由这里在线计算应答。文件清单在本地加密，Relay 看不到文件名。</p>
-      <div class="row end">
-        <button class="btn" id="export-codes">导出为旧分享码</button>
-        <button class="btn primary" id="create">创建分享</button>
+
+      <div id="codes" class="hidden">
+        <label class="field">旧 115:// 分享码</label>
+        <textarea id="codes-text" rows="6" readonly class="mono"></textarea>
+        <div class="row"><button class="btn small" id="codes-copy">复制</button><span class="hint" id="codes-info"></span></div>
+      </div>
+
+      <div id="result" class="hidden">
+        <div class="card">
+          <div class="card-head"><span class="card-title" id="res-title"></span><span class="badge ok">已创建</span></div>
+          <div class="meta" id="res-meta"></div>
+          <label class="field">分享链接</label>
+          <div class="linkbox"><input type="text" id="res-link" readonly><button class="btn small" id="copy-link">复制链接</button></div>
+          <label class="field">分享码（dc115:// 紧凑格式）</label>
+          <div class="linkbox"><input type="text" id="res-code" readonly><button class="btn small" id="copy-code">复制</button></div>
+          <div id="res-pwd" class="meta"></div>
+          <div id="res-skipped" class="msg warn hidden"></div>
+        </div>
+        <div class="row end"><button class="btn primary" id="done">完成</button></div>
       </div>
     </div>
+
+    <!-- ── 发布到群组模式 ── -->
+    <div id="group-mode" class="hidden">
+      <div id="group-form">
+        <label class="field">发布到哪些群（可多选）</label>
+        <div class="group-pick" id="group-list"><span class="hint">读取群列表…</span></div>
+        <div id="group-empty" class="notice hidden">
+          还没有加入任何群。请先在插件主页的「群组」Tab 建群或用邀请链接加入。
+        </div>
+
+        <label class="field" for="g-title">资源标题</label>
+        <input type="text" id="g-title" maxlength="200" placeholder="默认用选中的文件 / 目录名">
+        <label class="field" for="g-desc">简介（可选）</label>
+        <textarea id="g-desc" rows="3" maxlength="4000" placeholder="给群友看的说明，群内端到端加密"></textarea>
+        <label class="field" for="g-tags">标签（可选，逗号或空格分隔，最多 16 个）</label>
+        <input type="text" id="g-tags" maxlength="400" placeholder="例如：纪录片, 4K">
+
+        <label class="check" id="g-series-wrap" for="g-series">
+          <input type="checkbox" id="g-series">
+          <span>连载：源目录有新文件时自动同步更新到群</span>
+        </label>
+        <p class="hint hidden" id="g-series-hint">当前 DriveCat 版本不支持文件事件，连载只能在群组 Tab 里手动「同步更新」。升级 DriveCat 后可开启自动同步。</p>
+
+        <p class="hint" style="margin-top:8px">资源卡片和文件清单用群密钥加密后发到 Relay，Relay 看不到内容。群友秒存时由本机在线应答 115 校验，需要保持 DriveCat 运行（也可以由其他保种成员代答）。</p>
+        <div class="row end">
+          <button class="btn primary" id="g-publish">发布</button>
+        </div>
+      </div>
+
+      <div id="group-result" class="hidden">
+        <div class="card">
+          <div class="card-head"><span class="card-title" id="g-res-title"></span><span class="badge" id="g-res-badge"></span></div>
+          <div class="meta" id="g-res-meta"></div>
+          <div id="g-res-list"></div>
+          <div id="g-res-skipped" class="msg warn hidden"></div>
+        </div>
+        <div class="row end">
+          <button class="btn hidden" id="g-retry">重试失败的群</button>
+          <button class="btn primary" id="g-done">完成</button>
+        </div>
+      </div>
+    </div>
+
     <div class="msg" id="msg"></div>
-
-    <div id="codes" class="hidden">
-      <label class="field">旧 115:// 分享码</label>
-      <textarea id="codes-text" rows="6" readonly class="mono"></textarea>
-      <div class="row"><button class="btn small" id="codes-copy">复制</button><span class="hint" id="codes-info"></span></div>
-    </div>
-
-    <div id="result" class="hidden">
-      <div class="card">
-        <div class="card-head"><span class="card-title" id="res-title"></span><span class="badge ok">已创建</span></div>
-        <div class="meta" id="res-meta"></div>
-        <label class="field">分享链接</label>
-        <div class="linkbox"><input type="text" id="res-link" readonly><button class="btn small" id="copy-link">复制链接</button></div>
-        <label class="field">分享码（dc115:// 紧凑格式）</label>
-        <div class="linkbox"><input type="text" id="res-code" readonly><button class="btn small" id="copy-code">复制</button></div>
-        <div id="res-pwd" class="meta"></div>
-        <div id="res-skipped" class="msg warn hidden"></div>
-      </div>
-      <div class="row end"><button class="btn primary" id="done">完成</button></div>
-    </div>
-
   </div>
 
   <script src="common.js"></script>

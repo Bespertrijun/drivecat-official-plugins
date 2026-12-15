@@ -295,7 +295,13 @@ class ShareCreationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(ok["relay_url"], self.h.relay.url)
         bad = await self.h.call("a", "POST", "/settings/test-relay", {"relay_url": "relay.example.com"}, expect=400)
         self.assertIn("http", bad["detail"])
-        down = await self.h.call("a", "POST", "/settings/test-relay", {"relay_url": "http://127.0.0.1:9"}, expect=502)
+        # P0-05 C：非当前配置、且未通过 check_relay_url 的地址（http / 局域网）须用户显式授权才测试
+        refused = await self.h.call("a", "POST", "/settings/test-relay", {"relay_url": "http://127.0.0.1:9"},
+                                    expect=400)
+        self.assertTrue(refused.get("can_allow_private"))
+        self.assertIn("局域网", refused["detail"])
+        down = await self.h.call("a", "POST", "/settings/test-relay",
+                                 {"relay_url": "http://127.0.0.1:9", "allow_private": True}, expect=502)
         self.assertIn("连接失败", down["detail"])
 
     async def test_relay_error_is_reported(self):
@@ -327,9 +333,19 @@ class ShareCreationTests(unittest.IsolatedAsyncioTestCase):
     async def test_revoke_when_relay_unreachable_needs_force(self):
         share = await self.create(self.selection(self.movie))
         sid = share["share_id"]
+        # 配置中的 Relay 连不上：502 + can_force（保留原有覆盖）
+        await self.h.relay.stop()
+        try:
+            resp = await self.h.call("a", "DELETE", f"/shares/{sid}", expect=502)
+            self.assertTrue(resp["can_force"])
+        finally:
+            await self.h.relay.start()
+        # P0-05 C：分享所在 Relay 已不是配置的 Relay、且未通过 check_relay_url（http / 局域网）：
+        # 不发送 owner_secret，直接 400 + can_force，只允许用户确认后强制删除本地记录
         self.h.plugins["a"].shares.shares[sid]["relay_url"] = "http://127.0.0.1:9"
-        resp = await self.h.call("a", "DELETE", f"/shares/{sid}", expect=502)
+        resp = await self.h.call("a", "DELETE", f"/shares/{sid}", expect=400)
         self.assertTrue(resp["can_force"])
+        self.assertIn("强制删除", resp["detail"])
         await self.h.call("a", "DELETE", f"/shares/{sid}?force=true")
         self.assertEqual((await self.h.call("a", "GET", "/shares"))["shares"], [])
 

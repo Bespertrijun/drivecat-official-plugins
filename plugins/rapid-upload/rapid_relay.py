@@ -14,7 +14,7 @@ from urllib.parse import quote
 
 import aiohttp
 
-from rapid_netguard import GuardedResolver
+from rapid_netguard import GuardedResolver, check_relay_url, same_origin
 
 USER_AGENT = "DriveCat-RapidUpload/1"
 MAX_RESPONSE_BYTES = 4 * 1024 * 1024
@@ -75,8 +75,33 @@ async def read_body_limited(resp: aiohttp.ClientResponse, limit: int) -> bytes:
     return bytes(buf)
 
 
+class RedirectBlocked(aiohttp.ClientError):
+    """Relay 返回了 3xx 重定向：一律拒绝跟随（P0-05 B）。
+
+    aiohttp 3.14 的 ws_connect 没有 allow_redirects / max_redirects 参数，握手内部调用 request() 时用默认的
+    allow_redirects=True（最多 10 跳），握手成功后插件会立即发送分享 / 群凭证，所以必须在跟随之前中止。
+    """
+
+
+async def _refuse_redirect(session: aiohttp.ClientSession, ctx: Any,
+                           params: aiohttp.TraceRequestRedirectParams) -> None:
+    # on_request_redirect 在追加 history、真正跟随之前触发；这里抛异常即中止整个请求。
+    # 只记状态码，不记 Location（可能带敏感参数）。
+    raise RedirectBlocked(f"Relay 返回重定向 {params.response.status}，已拒绝跟随")
+
+
+def no_redirect_trace() -> aiohttp.TraceConfig:
+    """会话级防护：任何请求（含 WS 握手）一旦要跟随重定向就抛 RedirectBlocked。
+    普通 HTTP 请求本来就传 allow_redirects=False，不会触发该回调，行为不变。"""
+    trace = aiohttp.TraceConfig()
+    trace.on_request_redirect.append(_refuse_redirect)
+    trace.freeze()
+    return trace
+
+
 class RelaySessions:
-    """两个 aiohttp 会话：可信（设置中的 Relay）与受限（链接给出的其他 Relay）。"""
+    """两个 aiohttp 会话：可信（设置中的 Relay）与受限（链接给出的其他 Relay）。
+    两个会话都挂 no_redirect_trace()：WS 握手也绝不跟随重定向。"""
 
     def __init__(self):
         self._trusted: Optional[aiohttp.ClientSession] = None
@@ -87,12 +112,14 @@ class RelaySessions:
             if self._trusted is None or self._trusted.closed:
                 self._trusted = aiohttp.ClientSession(
                     headers={"User-Agent": USER_AGENT}, trust_env=False,
+                    trace_configs=[no_redirect_trace()],
                 )
             return self._trusted
         if self._guarded is None or self._guarded.closed:
             connector = aiohttp.TCPConnector(resolver=GuardedResolver(), use_dns_cache=False)
             self._guarded = aiohttp.ClientSession(
                 connector=connector, headers={"User-Agent": USER_AGENT}, trust_env=False,
+                trace_configs=[no_redirect_trace()],
             )
         return self._guarded
 
@@ -101,6 +128,15 @@ class RelaySessions:
             if session is not None and not session.closed:
                 await session.close()
         self._trusted = self._guarded = None
+
+
+async def session_for(sessions: "RelaySessions", relay: str, configured: str) -> aiohttp.ClientSession:
+    """按当前设置实时选择会话：与设置中的 Relay 同源 → 可信会话；否则校验 https + 全部解析为公网地址
+    （不通过抛 RelayAddressError）后用受限会话（GuardedResolver 在连接时再校验一次，防 DNS 重绑定）。"""
+    if configured and same_origin(relay, configured):
+        return sessions.get(True)
+    await check_relay_url(relay, configured)
+    return sessions.get(False)
 
 
 class RelayClient:

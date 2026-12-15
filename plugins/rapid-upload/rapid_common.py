@@ -1,5 +1,6 @@
-"""分享 / 接收两侧共用的小工具：错误类型、宿主能力探测、网盘目录扫描。"""
+"""分享 / 接收两侧共用的小工具：错误类型、宿主能力探测、网盘目录扫描、区间 SHA1 计算。"""
 
+import asyncio
 import re
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -69,6 +70,50 @@ def require_115_drive(context: Any, drive_id: int) -> Dict[str, Any]:
     return drive
 
 
+def _hash_fail(code: str, message: str) -> Dict[str, Any]:
+    return {"ok": False, "code": code, "message": message}
+
+
+async def hash_item_range(context: Any, item: Dict[str, Any], start: int, end: int, logger: Any,
+                          timeout: float) -> Dict[str, Any]:
+    """用宿主 drive.hash_range 计算 item（{drive_id, pickcode, …}）闭区间 [start, end] 的 SHA1。
+
+    返回 challenge_result 形状：{ok: True, sha1} 或 {ok: False, code, message}（busy / bad_request / error）。
+    分享应答与群保种应答共用。"""
+    try:
+        drive = await context.get_drive(item["drive_id"])
+    except Exception as exc:  # noqa: BLE001
+        if is_auth_error(exc):
+            return _hash_fail("error", "provider 115 login expired")
+        return _hash_fail("error", "provider drive unavailable")
+    try:
+        hash_range = host_method(drive, "hash_range")
+    except HostTooOld:
+        return _hash_fail("error", "宿主版本过旧，不支持 hash_range")
+    try:
+        async with asyncio.timeout(timeout):
+            digest = await hash_range(item["pickcode"], start, end)
+    except TimeoutError:
+        return _hash_fail("busy", "provider busy")
+    except ValueError:
+        return _hash_fail("bad_request", "invalid range")
+    except NotImplementedError:
+        return _hash_fail("error", "drive does not support hash_range")
+    except PermissionError:
+        return _hash_fail("error", "宿主版本过旧，不支持 hash_range")
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:  # noqa: BLE001
+        if is_auth_error(exc):
+            logger.warning("[RapidUpload] 分享方 115 登录已失效，无法应答校验")
+            return _hash_fail("error", "provider 115 login expired")
+        logger.warning(f"[RapidUpload] hash_range 失败: {type(exc).__name__}: {exc}")
+        return _hash_fail("error", "hash_range failed")
+    if not isinstance(digest, str) or not _SHA1_RE.fullmatch(digest):
+        return _hash_fail("error", "bad hash result")
+    return {"ok": True, "sha1": digest.lower()}
+
+
 async def scan_selection(
     drive: Any,
     default_parent_id: str,
@@ -117,7 +162,7 @@ async def scan_selection(
         skipped.append({"path": path, "reason": f"{err}，已跳过"})
         return True
 
-    def add_file(info: Any, path: str) -> None:
+    def add_file(info: Any, path: str, parent_id: str) -> None:
         if used.get(path):
             skipped.append({"path": path, "reason": "同名冲突，已跳过"})
             return
@@ -139,7 +184,8 @@ async def scan_selection(
             raise UserError(f"文件数超过单个分享 {max_files} 个的上限，请分批创建")
         used[path] = "file"
         files.append({"path": path, "size": size, "sha1": sha1, "pickcode": pickcode,
-                      "name": getattr(info, "name", "")})
+                      "name": getattr(info, "name", ""), "file_id": str(getattr(info, "id", "") or ""),
+                      "parent_id": str(parent_id)})
 
     async def walk(root_id: str, root_path: str) -> None:
         nonlocal scanned_dirs
@@ -173,11 +219,11 @@ async def scan_selection(
                         dir_paths.append(rel)
                     subdirs.append((str(child.id), rel))
                 else:
-                    add_file(child, rel)
+                    add_file(child, rel, dir_id)
             stack.extend(reversed(subdirs))
 
     seen_ids = set()
-    roots: List[Tuple[Any, str]] = []
+    roots: List[Tuple[Any, str, str]] = []
     for entry in selected:
         file_id = str(entry.get("id", ""))
         if not file_id or file_id in seen_ids:
@@ -189,11 +235,11 @@ async def scan_selection(
         if info is None:
             skipped.append({"path": label, "reason": "在所在目录中找不到，请刷新后重试"})
             continue
-        roots.append((info, info.name))
+        roots.append((info, info.name, parent_id))
 
     # 目录先占名，同名文件让位（与目录内部的处理一致）
     roots.sort(key=lambda r: not r[0].is_dir)
-    for info, name in roots:
+    for info, name, root_parent in roots:
         err = segment_error(name)
         if err:
             skipped.append({"path": name, "reason": f"名称不支持（{err}）"})
@@ -209,7 +255,7 @@ async def scan_selection(
                 dir_paths.append(name)
             await walk(str(info.id), name)
         else:
-            add_file(info, name)
+            add_file(info, name, root_parent)
 
     implied = set()
     for f in files:

@@ -105,7 +105,11 @@ class RouteAuthTests(unittest.IsolatedAsyncioTestCase):
             settings = (await c.get(base, headers=headers)).json()["settings"]
             self.assertEqual(set(settings), {"relay_url", "provider_max_pending", "min_range_bytes",
                                              "item_ranges_per_hour", "receiver_concurrency",
-                                             "receiver_interval_ms"})
+                                             "receiver_interval_ms", "group_create_token",
+                                             "group_create_token_set"})
+            # 建群口令只回显「是否已设置」，绝不回显明文
+            self.assertEqual(settings["group_create_token"], "")
+            self.assertIs(settings["group_create_token_set"], False)
             self.assertNotIn("provider_downurl_rps", settings)
 
 

@@ -13,8 +13,8 @@ from pydantic import BaseModel, Field
 
 from rapid_common import HostTooOld, UserError, host_method, is_auth_error, scan_selection
 from rapid_codec import code_path_error, format_code
-from rapid_netguard import RelayAddressError, normalize_relay_url
-from rapid_relay import RelayClient, RelayError, describe_relay_error
+from rapid_netguard import RelayAddressError, normalize_relay_url, same_origin
+from rapid_relay import RelayClient, RelayError, describe_relay_error, session_for
 from rapid_store import DEFAULT_SETTINGS, coerce_setting
 
 MAX_TEXT_CHARS = 4_000_000
@@ -75,6 +75,9 @@ class CreateTaskBody(BaseModel):
 
 class RelayTestBody(BaseModel):
     relay_url: str = Field(max_length=1000)
+    # P0-05 C：目标不是当前配置的 Relay、且未通过 check_relay_url（https + 全部公网）时，
+    # 只有用户显式勾选「允许测试局域网地址」才发 /healthz（不带任何凭证、禁止重定向）
+    allow_private: bool = False
 
 
 def _error(exc: UserError) -> JSONResponse:
@@ -115,14 +118,52 @@ def build_router(plugin: Any) -> APIRouter:
                                  if t.get("status") in ("queued", "running")),
         }
 
+    def public_settings() -> Dict[str, Any]:
+        """对外返回的设置：建群口令不回显明文，只给出是否已设置。"""
+        data = dict(plugin.settings)
+        data["group_create_token_set"] = bool(data.get("group_create_token"))
+        data["group_create_token"] = ""
+        return data
+
     @router.get("/settings")
     async def get_settings():
-        return {"settings": dict(plugin.settings), "defaults": DEFAULT_SETTINGS}
+        return {"settings": public_settings(), "defaults": DEFAULT_SETTINGS}
+
+    def _origin(url: Any) -> str:
+        try:
+            return normalize_relay_url(url) if isinstance(url, str) and url else ""
+        except RelayAddressError:
+            return ""
+
+    def _sync_create_tokens(old_relay: str, old_token: str, new_relay: str, token: str,
+                            *, given: bool, clear: bool, relay_changed: bool) -> None:
+        """P0-05 A：建群口令缓存严格按规范化 origin。旧 Relay 的口令只留在旧 origin 下；
+        修改 / 清除设置里的口令同步更新 / 清除当前默认 Relay 的缓存。"""
+        groups = getattr(plugin, "groups", None)
+        gstore = getattr(groups, "gstore", None)
+        if gstore is None:
+            return
+        config = gstore.load_config()
+        tokens = config["create_tokens"]
+        before = dict(tokens)
+        if relay_changed and old_relay and old_token and not given:
+            tokens[old_relay] = old_token
+        if new_relay:
+            if clear:
+                tokens.pop(new_relay, None)
+            elif given and token:
+                tokens[new_relay] = token
+        if tokens != before:
+            gstore.save_config(config)
 
     @router.put("/settings")
     async def put_settings(body: Dict[str, Any]):
         async def run():
             updated = dict(plugin.settings)
+            old_relay = _origin(updated.get("relay_url"))
+            old_token = str(updated.get("group_create_token") or "").strip()
+            clear_token = body.get("group_create_token_clear") is True
+            token_given = False
             for key, value in body.items():
                 if key not in DEFAULT_SETTINGS:
                     continue
@@ -132,19 +173,59 @@ def build_router(plugin: Any) -> APIRouter:
                         value = normalize_relay_url(value)
                 except (ValueError, RelayAddressError) as exc:
                     raise UserError(str(exc)) from None
+                if key == "group_create_token":
+                    if not value:
+                        # GET 不回显明文，前端回传空串表示“不修改”；清除需显式 group_create_token_clear
+                        continue
+                    token_given = True
                 updated[key] = value
+            new_relay = _origin(updated.get("relay_url"))
+            relay_changed = new_relay != old_relay
+            if clear_token:
+                updated["group_create_token"] = ""
+                token_given = False
+            elif relay_changed and not token_given:
+                # 换了 Relay 却没给新口令：旧口令不得被新 Relay 继承（只保留在旧 origin 的缓存下）
+                updated["group_create_token"] = ""
+            _sync_create_tokens(old_relay, old_token, new_relay,
+                                str(updated.get("group_create_token") or "").strip(),
+                                given=token_given, clear=clear_token, relay_changed=relay_changed)
             plugin.update_settings(updated)
-            return {"settings": dict(plugin.settings)}
+            if relay_changed:
+                # P0-05 C：立即断开现有连接，按新设置重新判定可信并重建
+                hub = getattr(getattr(plugin, "shares", None), "hub", None)
+                if hub is not None:
+                    try:
+                        await hub.reset()
+                    except Exception as exc:  # noqa: BLE001 - 设置已落盘，重建失败只记日志
+                        log = getattr(getattr(plugin, "context", None), "logger", None)
+                        if log is not None:
+                            log.warning(f"[RapidUpload] 切换 Relay 后重建连接失败: {type(exc).__name__}")
+            return {"settings": public_settings()}
         return await _guard(run)
 
     @router.post("/settings/test-relay")
     async def test_relay(body: RelayTestBody):
+        """P0-05 C：只请求 /healthz，不发送任何凭证；两个会话都禁止跟随重定向。
+        目标是当前配置的 Relay → 可信会话；否则必须通过 check_relay_url（https + 全部公网地址）走受限会话；
+        用户主动测试局域网 Relay 时须显式 allow_private=true。"""
         async def run():
             try:
                 relay = normalize_relay_url(body.relay_url)
             except RelayAddressError as exc:
                 raise UserError(str(exc)) from None
-            client = RelayClient(plugin.sessions.get(True), relay)
+            configured = str(plugin.settings.get("relay_url") or "")
+            if configured and same_origin(relay, configured):
+                session = plugin.sessions.get(True)
+            else:
+                try:
+                    session = await session_for(plugin.sessions, relay, configured)
+                except RelayAddressError as exc:
+                    if not getattr(body, "allow_private", False):
+                        raise UserError(f"{exc}。如果这是你自己局域网里的 Relay，请确认后勾选「允许测试局域网地址」",
+                                        400, extra={"can_allow_private": True}) from None
+                    session = plugin.sessions.get(True)    # 用户显式授权；只发 /healthz，不带凭证
+            client = RelayClient(session, relay)
             try:
                 ok = await client.health()
             except RelayError as err:
@@ -289,5 +370,9 @@ def build_router(plugin: Any) -> APIRouter:
                 "skipped": skipped,
             }
         return await _guard(run)
+
+    # ── 群组（rapid_group_routes.py；_guard 作为参数传入，避免两个模块互相导入） ──
+    from rapid_group_routes import build_group_routes
+    build_group_routes(router, plugin, _guard)
 
     return router

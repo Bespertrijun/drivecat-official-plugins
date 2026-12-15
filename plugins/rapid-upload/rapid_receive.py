@@ -9,15 +9,16 @@
 """
 
 import asyncio
+import re
 import secrets
 import time
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 from urllib.parse import urlsplit
 
 import aiohttp
 
 from rapid_codec import entries_to_items, looks_like_codes, parse_codes
-from rapid_common import HostTooOld, UserError, host_method, is_auth_error, require_115_drive
+from rapid_common import HostTooOld, UserError, file_pickcode, host_method, is_auth_error, require_115_drive
 from rapid_crypto import (
     LINK_ERRORS,
     PREID_RANGE,
@@ -39,8 +40,10 @@ FINAL_STATUSES = ("success", "skipped", "unavailable", "share_offline", "failed"
 RETRY_STATUSES = ("failed", "share_offline", "auth_expired")
 COUNT_KEYS = ("pending",) + FINAL_STATUSES
 MAX_ROUNDS = 3
+MAX_BAD_SEEDERS = 3            # GROUPS_PROTOCOL.md §9.6：同一文件最多换 3 个不同的群保种者（与油猴脚本一致）
 RESTART_DELAYS = (2, 5)
 MAX_TASKS = 30
+MAX_AUTO_TASKS = 30            # 2.13：自动追更任务的独立历史上限（不挤占手动接收的 MAX_TASKS）
 CACHED_ITEM_SETS = 4
 SAVE_INTERVAL = 1.0
 INDEX_FILE = "receive_tasks.json"
@@ -108,6 +111,8 @@ class ReceiveService:
         self.sessions = sessions
         self.get_settings = get_settings
         self.log = logger
+        # 群组服务（rapid_groups.GroupService），由 main.py 在其启动后注入；为 None 时群来源任务直接报错
+        self.groups: Any = None
         self.tasks: Dict[str, Dict[str, Any]] = {}
         self._items: Dict[str, Dict[str, Any]] = {}      # task_id → {"items": [...], "empty_dirs": [...]}
         self._dirty: set = set()
@@ -407,15 +412,107 @@ class ReceiveService:
         await self._queue.put(task_id)
         return self.public_task(task, include_items=False)
 
+    async def create_group_task(self, *, group_id: str, post_id: str, drive_id: int, parent_id: str,
+                                target_label: str = "", selected_item_ids: Optional[List[str]] = None,
+                                selected_empty_dirs: Optional[List[str]] = None,
+                                exclude_sha1s: Optional[Iterable[str]] = None,
+                                preloaded: Optional[Any] = None,
+                                auto_follow: bool = False) -> Dict[str, Any]:
+        """从群帖子建接收任务（GROUPS_PROTOCOL.md §9.5 / §9.6）。
+
+        清单由 GroupService.load_manifest 拉取、解密并校验（卡片 / 清单一致、防回滚）；
+        任务 source 只记 (kind, group_id, post_id, revision)，不落任何密钥——区间校验时按群取用。
+        exclude_sha1s：已存过的文件（自动追更只取新增，只增不删）。
+        preloaded：2.16 调用方刚经 load_manifest 验证过的 (帖子信息, 清单)；属于同一帖子且版本不落后于
+        本地已知最新 revision 时直接复用，不再二次请求 Relay（远程 /save 要在 Relay 15 秒超时内回执）。
+        """
+        if self.groups is None:
+            raise UserError("群组功能未启用，无法从群组秒存")
+        drive_info = require_115_drive(self.ctx, drive_id)
+        info = manifest = None
+        if isinstance(preloaded, tuple) and len(preloaded) == 2:
+            p_info, p_manifest = preloaded
+            if (isinstance(p_info, dict) and isinstance(p_manifest, dict)
+                    and p_info.get("post_id") == post_id and is_int(p_info.get("revision"))
+                    and p_info["revision"] >= self.groups.known_revision(group_id, post_id)
+                    and isinstance(p_manifest.get("items"), list)
+                    and isinstance(p_manifest.get("empty_dirs"), list)):
+                info, manifest = p_info, p_manifest
+        if info is None or manifest is None:
+            info, manifest = await self.groups.load_manifest(group_id, post_id)
+        items = list(manifest["items"])
+        empty_dirs = list(manifest["empty_dirs"])
+        if selected_item_ids is not None:
+            wanted = {str(i) for i in selected_item_ids}
+            items = [i for i in items if i["id"] in wanted]
+            if selected_empty_dirs is None:
+                empty_dirs = []
+        if selected_empty_dirs is not None:
+            wanted_dirs = set(selected_empty_dirs)
+            empty_dirs = [d for d in empty_dirs if d in wanted_dirs]
+        if exclude_sha1s is not None:
+            seen = {str(s).lower() for s in exclude_sha1s}
+            items = [i for i in items if i["sha1"] not in seen]
+            empty_dirs = []
+        if not items and not empty_dirs:
+            raise UserError("没有需要秒存的文件" if exclude_sha1s is not None else "没有选中任何文件")
+
+        card = info.get("card") or {}
+        task_id = secrets.token_hex(8)
+        now = int(time.time())
+        task = {
+            "id": task_id,
+            "kind": "group",
+            "title": card.get("title") or manifest.get("title", ""),
+            "status": "queued",
+            "message": "",
+            "created_at": now,
+            "updated_at": now,
+            "started_at": None,
+            "finished_at": None,
+            "target": {"drive_id": drive_id, "drive_name": drive_info.get("name", ""),
+                       "parent_id": str(parent_id or "0"), "label": target_label or ""},
+            "total": len(items),
+            "total_size": sum(i["size"] for i in items),
+            "current": [],
+            "warnings": [],
+            "counts": {},
+            "source": {"kind": "group", "group_id": group_id, "post_id": post_id,
+                       "revision": info["revision"], "total_items": len(manifest["items"]),
+                       # 2.6 ①：绑定创建时的群身份代次，覆盖导入换身份后禁止旧任务继续或回写新身份台账/保种
+                       "identity_epoch": self.groups.identity_epoch(group_id),
+                       # 2.6 ⑪：同时绑定不可复用的本地身份标识与成员 ID，退群 + forget 后重新加入同群代次归零也无法复用
+                       "identity_id": self.groups.identity_id(group_id),
+                       "member_id": (self.groups.groups.get(group_id) or {}).get("member_id")},
+            # 2.13：自动追更任务单独计入 MAX_AUTO_TASKS 历史池，不挤占手动接收的 MAX_TASKS 条历史
+            "auto_follow": bool(auto_follow),
+        }
+        task_items = [
+            {"id": i["id"], "path": i["path"], "size": i["size"], "sha1": i["sha1"],
+             "preid": i.get("preid", ""), "status": "pending", "message": "", "file_id": ""}
+            for i in items
+        ]
+        self.tasks[task_id] = task
+        self._items[task_id] = {"items": task_items, "empty_dirs": empty_dirs}
+        self._prune()
+        self._touch(task, now=True)
+        await self._queue.put(task_id)
+        return self.public_task(task, include_items=False)
+
     def _prune(self) -> None:
-        if len(self.tasks) <= MAX_TASKS:
-            return
-        finished = sorted(
-            (t for t in self.tasks.values() if t.get("status") not in ACTIVE_TASK_STATES),
-            key=lambda t: t.get("created_at", 0),
-        )
-        for task in finished[: len(self.tasks) - MAX_TASKS]:
-            self._delete_files(task["id"])
+        """淘汰最早结束的历史任务。2.13：手动接收（含普通分享）与自动追更分两个池子各自限额：
+        手动池 MAX_TASKS 条、自动追更池 MAX_AUTO_TASKS 条；进行中的任务从不淘汰。
+        旧版本落盘的任务没有 auto_follow 字段，按手动任务计。"""
+        for auto, limit in ((False, MAX_TASKS), (True, MAX_AUTO_TASKS)):
+            pool = [t for t in self.tasks.values() if bool(t.get("auto_follow")) is auto]
+            if len(pool) <= limit:
+                continue
+            finished = sorted(
+                (t for t in pool if t.get("status") not in ACTIVE_TASK_STATES),
+                key=lambda t: t.get("created_at", 0),
+            )
+            for task in finished[: len(pool) - limit]:
+                self._delete_files(task["id"])
 
     def _delete_files(self, task_id: str) -> None:
         self.tasks.pop(task_id, None)
@@ -429,6 +526,10 @@ class ReceiveService:
         source = task.get("source") or {}
         out["share_id"] = source.get("share_id")
         out["relay_host"] = source.get("relay_host")
+        # 群来源任务：只暴露定位帖子所需的标识（source 里本来就不含任何密钥）
+        out["group_id"] = source.get("group_id")
+        out["post_id"] = source.get("post_id")
+        out["revision"] = source.get("revision")
         data = self._items.get(task["id"]) if not include_items else self._items_of(task["id"])
         if data is not None:
             out["counts"] = self._counts(data["items"])
@@ -454,6 +555,9 @@ class ReceiveService:
         task = self.get_task(task_id)
         if task["status"] in ACTIVE_TASK_STATES:
             raise UserError("任务正在进行中")
+        if task.get("kind") == "group" and self.groups is not None \
+                and not self.groups.matches_identity(task.get("source") or {}):
+            raise UserError("该群的成员身份已更换，无法继续旧身份的接收任务", 409)
         data = self._items_of(task_id)
         if data.get("lost"):
             raise UserError(LOST_MESSAGE)
@@ -479,6 +583,46 @@ class ReceiveService:
             self._current.cancel()
             await asyncio.gather(self._current, return_exceptions=True)
         return self.public_task(task, include_items=False)
+
+    def cancel_group_tasks(self, gid: str) -> int:
+        """2.6 ⑪：群身份隔离（覆盖导入换身份）或 forget 清除本机记录时，取消该群全部排队 / 运行中的旧接收任务。
+
+        同步执行（forget() 为同步方法）：排队任务直接标记 cancelled；运行中的任务置 cancel_requested 后取消，
+        由 _run_task 的 finally 收尾为 cancelled。即使取消生效前任务又走到 challenge / 回写，
+        _Engine._check_identity() 与 GroupService.matches_identity() 也会拦截。返回取消的任务数。
+
+        此外，本机持久化存储里属于该群的全部任务（含已中断 / 失败 / 已结束 / 旧格式无 identity_id 的任务）
+        统一在 source 上打 identity_invalidated 标记并立即落盘，退群 forget 重加同群后也无法被重试或回写。"""
+        if not isinstance(gid, str) or not gid:
+            return 0
+        count = invalidated = 0
+        for task_id, task in list(self.tasks.items()):
+            source = task.get("source") if isinstance(task, dict) else None
+            if not isinstance(source, dict) or source.get("group_id") != gid:
+                continue
+            if source.get("kind") != "group" and task.get("kind") != "group":
+                continue
+            status = task.get("status")
+            if status == "queued":
+                task["status"] = "cancelled"
+                task["message"] = "群身份已变化，旧任务已取消"
+                count += 1
+            elif (status == "running" and self._current_id == task_id and self._current is not None
+                    and not self._current.done()):
+                task["cancel_requested"] = True
+                self._current.cancel()
+                count += 1
+            # 2.6 ⑪：该群全部持久化任务统一打标失效并落盘（matches_identity() 据此直接拒绝重试 / 回写）。
+            # 标记写在任务索引里：历史任务的条目往往不在内存缓存（_flush 会跳过其条目文件），
+            # 所以显式置 _index_dirty，确保索引一定重写
+            source["identity_invalidated"] = True
+            self._index_dirty = True
+            self._touch(task, now=True)
+            invalidated += 1
+        if count or invalidated:
+            self.log.info(f"[RapidUpload] 群 {gid} 身份已变化 / 已清除，取消了 {count} 个旧接收任务，"
+                          f"标记失效 {invalidated} 个")
+        return count
 
     def delete(self, task_id: str) -> None:
         task = self.get_task(task_id)
@@ -517,6 +661,9 @@ class ReceiveService:
             self._touch(task, now=True)
             if data.get("lost"):
                 raise UserError(LOST_MESSAGE)
+            if task.get("kind") == "group" and self.groups is not None \
+                    and not self.groups.matches_identity(task.get("source") or {}):
+                raise UserError("该群的成员身份已更换，旧身份的接收任务已停止", 409)
             engine = await self._build_engine(task, data)
             await engine.run()
             if engine.auth_failed:
@@ -545,6 +692,12 @@ class ReceiveService:
             task["finished_at"] = int(time.time())
             task.pop("cancel_requested", None)
             self._touch(task, now=True)
+            if task.get("kind") == "group" and self.groups is not None:
+                data = self._items.get(task["id"]) or {}
+                try:
+                    self.groups.record_saved(task, data.get("items") or [])
+                except Exception as exc:  # noqa: BLE001 - 台账写失败不能影响任务终态
+                    self.log.warning(f"[RapidUpload] 写入群组已存台账失败: {type(exc).__name__}: {exc}")
 
     async def _build_engine(self, task: Dict[str, Any], data: Dict[str, Any]) -> "_Engine":
         target = task["target"]
@@ -559,7 +712,18 @@ class ReceiveService:
         list_files = host_method(drive, "list_files")
         client = None
         source = task.get("source")
-        if source:
+        if source and source.get("kind") == "group":
+            # 群来源：区间校验走 GroupService.challenge（X-Member-Secret + post_mac_key），不建分享 Relay 客户端
+            groups = getattr(self, "groups", None)
+            if groups is None:
+                raise UserError("群组功能未启用，无法从群组秒存")
+            gid = source.get("group_id")
+            rec = groups.groups.get(gid) if isinstance(gid, str) else None
+            if rec is None:
+                raise UserError("这个群已不在本机的群列表里（可能已退出或凭证已清除）")
+            if rec.get("status") != "active":
+                raise UserError(f"这个群当前不可用（{rec.get('status')}），无法从群组秒存")
+        elif source:
             configured = self.get_settings().get("relay_url", "")
             trusted = bool(configured) and same_origin(source["relay"], configured)
             if not trusted:
@@ -587,7 +751,7 @@ class _Engine:
         self.dir_ids: Dict[str, str] = {"": task["target"]["parent_id"]}
         self.dir_errors: Dict[str, str] = {}
         self.dir_locks: Dict[str, asyncio.Lock] = {}
-        self.listings: Dict[str, Dict[str, List[Tuple[bool, str]]]] = {}
+        self.listings: Dict[str, Dict[str, List[Tuple[bool, str, str, str]]]] = {}
         self.list_locks: Dict[str, asyncio.Lock] = {}
         self.auth_failed = False
 
@@ -637,16 +801,18 @@ class _Engine:
             self.dir_ids[rel] = str(dir_id)
             return self.dir_ids[rel]
 
-    async def listing(self, dir_id: str) -> Dict[str, List[Tuple[bool, str]]]:
+    async def listing(self, dir_id: str) -> Dict[str, List[Tuple[bool, str, str, str]]]:
         if dir_id in self.listings:
             return self.listings[dir_id]
         lock = self.list_locks.setdefault(dir_id, asyncio.Lock())
         async with lock:
             if dir_id not in self.listings:
-                index: Dict[str, List[Tuple[bool, str]]] = {}
+                index: Dict[str, List[Tuple[bool, str, str, str]]] = {}
                 for f in await self.list_files(dir_id):
                     sha1 = getattr(f, "content_hash", None) or ""
-                    index.setdefault(f.name, []).append((bool(f.is_dir), str(sha1).lower()))
+                    # (is_dir, sha1, pickcode, file_id)：已存台账 / 自动保种零开销取 pickcode（设计 §4.2 第 4 条）
+                    index.setdefault(f.name, []).append((bool(f.is_dir), str(sha1).lower(), file_pickcode(f),
+                        str(getattr(f, "id", "") or "")))
                 self.listings[dir_id] = index
             return self.listings[dir_id]
 
@@ -707,13 +873,18 @@ class _Engine:
                     raise _AuthExpired() from None
                 self._mark(item, "failed", f"读取目标目录失败：{exc}")
                 return False
-            if any(not is_dir and sha1 == item["sha1"] for is_dir, sha1 in listing.get(name, [])):
-                self._mark(item, "skipped", "目标目录已有同名且内容相同的文件")
+            same = [e for e in listing.get(name, []) if not e[0] and e[1] == item["sha1"]]
+            if same:
+                # 已有同内容文件：也记下 pickcode / 所在目录，供已存台账与自动保种使用（设计 §4.2 第 4 条）
+                item["pickcode"], item["parent_id"] = same[0][2], dir_id
+                self._mark(item, "skipped", "目标目录已有同名且内容相同的文件", same[0][3])
                 return False
             status, message, file_id = await self.upload(item, dir_id, name)
+            if status == "success":
+                item["parent_id"] = dir_id
             self._mark(item, status, message, file_id)
             if status == "success":
-                listing.setdefault(name, []).append((False, item["sha1"]))
+                listing.setdefault(name, []).append((False, item["sha1"], item.get("pickcode", ""), file_id))
             return True
         except _AuthExpired:
             self.auth_failed = True
@@ -725,9 +896,10 @@ class _Engine:
 
     async def upload(self, item: Dict[str, Any], dir_id: str, name: str) -> Tuple[str, str, str]:
         restarts = 0
+        avoid: List[str] = []          # 本文件已确认应答错误的群保种者（跨重试保留）
         while True:
             try:
-                return await self.handshake(item, dir_id, name)
+                return await self.handshake(item, dir_id, name, avoid)
             except _ItemDone as done:
                 return done.status, done.message, ""
             except _Restart as again:
@@ -736,9 +908,67 @@ class _Engine:
                 await asyncio.sleep(RESTART_DELAYS[restarts])
                 restarts += 1
 
-    async def handshake(self, item: Dict[str, Any], dir_id: str, name: str) -> Tuple[str, str, str]:
+    async def handshake(self, item: Dict[str, Any], dir_id: str, name: str,
+                        avoid: Optional[List[str]] = None) -> Tuple[str, str, str]:
+        """GROUPS_PROTOCOL.md §9.6：群来源某轮提交的 sign_val 被 115 判失败 → 避开该保种者从头重新握手；
+        同一文件最多换 MAX_BAD_SEEDERS 个不同的保种者。
+
+        2.11：只有「明确确认的校验值拒绝」才调用 challenge_feedback 举报；其他未知 115 失败（频控、
+        status=9、缺 status 等）只换节点重试，绝不举报，避免误伤诚实保种者。"""
+        avoid = [] if avoid is None else avoid
+        while True:
+            result, verdict = await self._handshake_once(item, dir_id, name, avoid)
+            if verdict is None:
+                return result
+            bad_ref, confirmed = verdict
+            avoid.append(bad_ref)
+            if confirmed:
+                self._check_identity()                 # 2.6 ⑪：举报前同样复核身份，绝不以新身份凭证举报
+                await self.svc.groups.challenge_feedback(self.source["group_id"], self.source["post_id"], bad_ref)
+            if len(avoid) >= MAX_BAD_SEEDERS:
+                return "failed", f"{result[1]}（已换 {len(avoid)} 个保种者，仍未通过 115 校验）", ""
+
+    _FAIL_PREFIX = "115 秒传失败(status="
+    # 2.11：明确的「校验值不对」失败语义（与油猴 runner.js isCheckValueRejection 及 GROUPS_PROTOCOL.md §9.6 完全对齐，
+    # 不匹配裸 "sign" / "check" / "sha1" 子串，避免 "check service unavailable" 等非校验失败误举报诚实保种者）
+    _CHECK_VALUE_FAIL_RE = re.compile(
+        r"二次校验|校验失败|校验错误|校验不通过"
+        r"|sign[\s_-]*(?:check[\s_-]*)?(?:fail|invalid|error|wrong|mismatch)"
+        r"|check[\s_-]*(?:fail|invalid|error|wrong|mismatch)"
+        r"|sha1[\s_-]*(?:fail|invalid|error|wrong|mismatch)",
+        re.IGNORECASE,
+    )
+    # 与保种者无关的失败：出现任一即不认定为校验值拒绝
+    _NOT_SEEDER_FAIL_RE = re.compile(
+        r"频繁|频控|限流|空间不足|容量不足|目录不存在|target missing|rate[\s_-]*limit|quota|too many",
+        re.IGNORECASE,
+    )
+
+    @classmethod
+    def _seeder_verdict(cls, res: Any, message: str) -> Optional[bool]:
+        """提交群保种者 sign_val 后 115 返回 failed 时的判定。
+
+        返回 True = 明确确认的校验值拒绝（换节点 + 举报）；False = 其他 115 失败（只换节点，不举报）；
+        None = 宿主本地的参数 / 解析类失败，与保种者无关（不换节点）。
+        宿主把 2 / 1 / 7 以外的状态统一提示为「115 秒传失败(status=X): statusmsg」，并在 code 带上 115 错误码；
+        登录失效时宿主的 login() 已抛 DriveAuthError（→ _AuthExpired），走不到这里。"""
+        if not message.startswith(cls._FAIL_PREFIX):
+            return None
+        raw_status, _, tail = message[len(cls._FAIL_PREFIX):].partition(")")
+        if cls._NOT_SEEDER_FAIL_RE.search(tail):
+            return False
+        if raw_status.strip() != "0":
+            return False
+        code = getattr(res, "code", None)
+        code_701 = (is_int(code) and code == 701) or (isinstance(code, str) and code.strip() == "701")
+        return bool(code_701 or cls._CHECK_VALUE_FAIL_RE.search(tail))
+
+    async def _handshake_once(self, item: Dict[str, Any], dir_id: str, name: str,
+                              avoid: List[str]) -> Tuple[Tuple[str, str, str], Optional[Tuple[str, bool]]]:
+        """一次完整握手。返回 (结果, None 或 (需要避开的 provider_ref, 是否确认为校验值拒绝))。"""
         size, sha1, preid = item["size"], item["sha1"], item.get("preid") or ""
         sign_key = sign_value = ""
+        ref: Optional[str] = None       # 本轮提交给 115 的 sign_val 来自哪个群保种者
         for rnd in range(MAX_ROUNDS):
             try:
                 res = await self.rapid_upload(name, size, sha1, dir_id,
@@ -755,28 +985,73 @@ class _Engine:
                     raise HostTooOld("目标网盘不支持秒传") from None
                 if isinstance(exc, (aiohttp.ClientError, TimeoutError, ConnectionError, OSError)):
                     raise _Restart(f"115 网络错误：{type(exc).__name__}") from None
-                return "failed", f"秒传出错：{exc}", ""
+                return ("failed", f"秒传出错：{exc}", ""), None
             status = getattr(res, "status", None)
             if not isinstance(status, str):
                 raise HostTooOld()
             message = str(getattr(res, "message", "") or "")
             if status == "success":
                 info = getattr(res, "file", None)
-                return "success", "", str(getattr(info, "id", "") or "")
+                item["pickcode"] = file_pickcode(info) if info is not None else ""
+                return ("success", "", str(getattr(info, "id", "") or "")), None
             if status == "unavailable":
-                return "unavailable", message or "115 上没有这个文件，无法秒传", ""
+                return ("unavailable", message or "115 上没有这个文件，无法秒传", ""), None
             if status == "failed":
-                return "failed", message or "115 秒传失败", ""
+                # 2.11：只在本轮提交的是群保种者 sign_val 时判定；确认的校验值拒绝才举报，其余 115 失败只换节点
+                verdict = self._seeder_verdict(res, message) if ref else None
+                bad = (ref, verdict) if verdict is not None else None
+                return ("failed", message or "115 秒传失败", ""), bad
             if status != "challenge":
-                return "failed", f"未知的秒传结果：{status}", ""
+                return ("failed", f"未知的秒传结果：{status}", ""), None
             if rnd == MAX_ROUNDS - 1:
-                return "failed", "115 连续要求二次校验，超过 3 轮握手", ""
+                return ("failed", "115 连续要求二次校验，超过 3 轮握手", ""), None
             start, end = getattr(res, "range_start", None), getattr(res, "range_end", None)
             if not (is_int(start) and is_int(end)) or not 0 <= start <= end < max(size, 1):
-                return "failed", f"115 返回的校验区间异常：{getattr(res, 'sign_check', '')}", ""
-            sign_value = await self.answer(item, start, end, sha1, preid, size)
+                return ("failed", f"115 返回的校验区间异常：{getattr(res, 'sign_check', '')}", ""), None
+            sign_value, ref = await self._answer(item, start, end, sha1, preid, size, avoid)
             sign_key = str(getattr(res, "sign_key", "") or "")
-        return "failed", "超过 3 轮握手", ""
+        return ("failed", "超过 3 轮握手", ""), None
+
+    async def _answer(self, item: Dict[str, Any], start: int, end: int, sha1: str, preid: str,
+                      size: int, avoid: List[str]) -> Tuple[str, Optional[str]]:
+        """返回 (sign_value, provider_ref)；只有真正向群保种者要了区间 SHA1 时才有 provider_ref。"""
+        local = (start == 0 and end == size - 1) or (bool(preid) and (start, end) == PREID_RANGE)
+        if self.source.get("kind") == "group" and not local:
+            return await self._group_answer(item, start, end, avoid)
+        return await self.answer(item, start, end, sha1, preid, size), None
+
+    def _check_identity(self) -> None:
+        """2.6 ⑪：群来源任务每次向 Relay 发起 challenge / challenge_feedback 前实时复核任务身份；
+        运行中覆盖导入换身份、或退群 + forget 后重新加入同群时立即终止旧任务，绝不用新身份凭证发请求。"""
+        if self.source.get("kind") != "group":
+            return
+        groups = getattr(self.svc, "groups", None)
+        matches = getattr(groups, "matches_identity", None)
+        if not callable(matches) or not matches(self.source):
+            raise UserError("群身份已变化，旧任务已终止", 409)
+
+    async def _group_answer(self, item: Dict[str, Any], start: int, end: int,
+                            avoid: List[str]) -> Tuple[str, str]:
+        from rapid_group_relay import MEMBERSHIP_ERRORS, describe_group_error  # 群组模块按需加载
+        groups = getattr(self.svc, "groups", None)
+        if groups is None:
+            raise _ItemDone("failed", "群组功能未启用，无法应答 115 的区间校验")
+        self._check_identity()                         # 2.6 ⑪：在 try 之外，身份变化终止整个任务而非单文件失败
+        try:
+            return await groups.challenge(self.source["group_id"], self.source["post_id"], item["id"],
+                                          start, end, avoid=list(avoid))
+        except UserError as exc:
+            raise _ItemDone("failed", str(exc)) from None
+        except RelayError as err:
+            if err.code == "seed_offline":
+                raise _ItemDone("share_offline", "当前没有在线的保种者") from None
+            if err.code in MEMBERSHIP_ERRORS or err.code == "rate_limited":
+                # 成员身份失效，或本小时群 challenge 配额已用完：短时间重试没有意义
+                raise _ItemDone("failed", describe_group_error(err)) from None
+            if err.code in ("provider_busy", "challenge_timeout", "provider_error", "network") \
+                    or err.status in (503, 504):
+                raise _Restart(describe_group_error(err)) from None
+            raise _ItemDone("failed", describe_group_error(err)) from None
 
     async def answer(self, item: Dict[str, Any], start: int, end: int, sha1: str, preid: str,
                      size: int) -> str:

@@ -9,6 +9,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 from rapid_common import (
     HostTooOld,
     UserError,
+    hash_item_range,
     host_method,
     is_auth_error,
     require_115_drive,
@@ -31,7 +32,7 @@ from rapid_crypto import (
     web_link,
 )
 from rapid_provider import REJECT_EXPIRED, ProviderHub
-from rapid_relay import RelayClient, RelayError, describe_relay_error
+from rapid_relay import RelayClient, RelayError, describe_relay_error, session_for
 from rapid_store import JsonStore, safe_name
 
 TTL_MIN = 3600
@@ -106,8 +107,13 @@ class ShareService:
         self._background: set = set()
         self.hub = ProviderHub(
             lambda: self.sessions.get(True), self.active_by_relay,
-            self.handle_challenge, self._on_rejected, logger,
+            self.handle_challenge, self.on_register_rejected, logger,   # 2.5：回调带 relay_url，核对分享归属
+            session_for=self._provider_session,
         )
+
+    async def _provider_session(self, relay: str) -> Any:
+        """应答连接的会话：每次建连按当前设置判定是否可信（不持久化 trust 状态）。"""
+        return await session_for(self.sessions, relay, self.get_settings().get("relay_url", ""))
 
     # ── 生命周期 ──
 
@@ -205,12 +211,25 @@ class ShareService:
         return expired
 
     def _on_rejected(self, share_id: str, reason: str) -> None:
+        """兼容旧的本地调用：按分享自身记录的 Relay 处理（不经 WS 回执，来源可信）。"""
+        rec = self.shares.get(share_id)
+        if rec is None:
+            return
+        self.on_register_rejected(rec.get("relay_url", ""), share_id, reason)
+
+    def on_register_rejected(self, relay_url: str, share_id: str, reason: str) -> None:
         """Relay 拒绝认领。只有 not_found_or_expired 才标记失效；其他原因（too_many_shares、
-        未知值）都保留分享（§5.2）——RelayConnection 已经过滤，这里再兜底一次。"""
+        未知值）都保留分享（§5.2）——RelayConnection 已经过滤，这里再兜底一次。
+
+        2.5：回执必须来自该分享所属的 Relay（relay_url 与本地记录一致）才标记 expired；
+        其他 Relay 伪造 / 串号的回执一律忽略，绝不让旧普通分享被错误失效。"""
         if reason != REJECT_EXPIRED:
             return
         rec = self.shares.get(share_id)
         if rec is None or rec.get("status") != "active":
+            return
+        if not isinstance(relay_url, str) or not relay_url or rec.get("relay_url") != relay_url:
+            self.log.warning(f"[RapidUpload] 忽略非所属 Relay 对分享 {share_id} 的拒绝回执")
             return
         rec["status"] = "expired"
         rec["status_reason"] = reason
@@ -355,7 +374,9 @@ class ShareService:
 
         mapping = {
             str(i + 1): {"drive_id": drive_id, "pickcode": f["pickcode"], "size": f["size"],
-                         "sha1": f["sha1"], "path": f["path"]}
+                         "sha1": f["sha1"], "path": f["path"],
+                         # 2.14 ①：仅存本机映射供复用发布到群时保种自愈（绝不进公开分享响应或加密清单）
+                         "file_id": f.get("file_id", ""), "parent_id": f.get("parent_id", "")}
             for i, f in enumerate(files)
         }
         rec = {
@@ -463,14 +484,25 @@ class ShareService:
 
     async def revoke(self, share_id: str, force: bool = False) -> None:
         rec = self._get(share_id)
-        client = RelayClient(self.sessions.get(True), rec["relay_url"])
+        from rapid_netguard import RelayAddressError  # noqa: PLC0415 - 只在撤销路径用到
+        # P0-05 C：按当前设置实时选择会话——与设置中的 Relay 同源才用可信会话，否则先 check_relay_url 再走受限会话；
+        # 旧 Relay 已不可信时不发送 owner_secret，只允许用户确认后强制删除本地记录。
         try:
-            await client.delete_share(share_id, rec["owner_secret"])
-        except RelayError as err:
-            # 404 = 已不存在（过期 / 已撤销），照常删除本地记录
-            if err.status != 404 and not force:
-                raise UserError(f"撤销失败：{describe_relay_error(err)}（可选择强制删除本地记录）", 502,
+            session = await self._provider_session(rec["relay_url"])
+        except RelayAddressError as exc:
+            session = None
+            if not force:
+                raise UserError(f"撤销失败：{exc}（可选择强制删除本地记录）", 400,
                                 extra={"can_force": True}) from None
+        if session is not None:
+            client = RelayClient(session, rec["relay_url"])
+            try:
+                await client.delete_share(share_id, rec["owner_secret"])
+            except RelayError as err:
+                # 404 = 已不存在（过期 / 已撤销），照常删除本地记录
+                if err.status != 404 and not force:
+                    raise UserError(f"撤销失败：{describe_relay_error(err)}（可选择强制删除本地记录）", 502,
+                                    extra={"can_force": True}) from None
         await self.hub.unregister(rec["relay_url"], [share_id])
         self.shares.pop(share_id, None)
         self._items.pop(share_id, None)
@@ -557,35 +589,5 @@ class ShareService:
         return result
 
     async def _hash(self, item: Dict[str, Any], start: int, end: int) -> Dict[str, Any]:
-        try:
-            drive = await self.ctx.get_drive(item["drive_id"])
-        except Exception as exc:  # noqa: BLE001
-            if is_auth_error(exc):
-                return _fail("error", "provider 115 login expired")
-            return _fail("error", "provider drive unavailable")
-        try:
-            hash_range = host_method(drive, "hash_range")
-        except HostTooOld:
-            return _fail("error", "宿主版本过旧，不支持 hash_range")
-        try:
-            async with asyncio.timeout(HASH_TIMEOUT):
-                digest = await hash_range(item["pickcode"], start, end)
-        except TimeoutError:
-            return _fail("busy", "provider busy")
-        except ValueError:
-            return _fail("bad_request", "invalid range")
-        except NotImplementedError:
-            return _fail("error", "drive does not support hash_range")
-        except PermissionError:
-            return _fail("error", "宿主版本过旧，不支持 hash_range")
-        except asyncio.CancelledError:
-            raise
-        except Exception as exc:  # noqa: BLE001
-            if is_auth_error(exc):
-                self.log.warning("[RapidUpload] 分享方 115 登录已失效，无法应答校验")
-                return _fail("error", "provider 115 login expired")
-            self.log.warning(f"[RapidUpload] hash_range 失败: {type(exc).__name__}: {exc}")
-            return _fail("error", "hash_range failed")
-        if not isinstance(digest, str) or not _SHA1_RE.fullmatch(digest):
-            return _fail("error", "bad hash result")
-        return {"ok": True, "sha1": digest.lower()}
+        # HASH_TIMEOUT 在调用时读取：测试会临时调小它
+        return await hash_item_range(self.ctx, item, start, end, self.log, HASH_TIMEOUT)

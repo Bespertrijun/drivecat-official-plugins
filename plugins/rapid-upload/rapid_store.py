@@ -27,6 +27,7 @@ DEFAULT_SETTINGS: Dict[str, Any] = {
     "item_ranges_per_hour": 8,
     "receiver_concurrency": 1,
     "receiver_interval_ms": 500,
+    "group_create_token": "",
 }
 
 # (最小值, 最大值)
@@ -181,6 +182,17 @@ def coerce_setting(key: str, value: Any) -> Any:
         if not isinstance(value, str):
             raise ValueError("Relay 地址必须是字符串")
         return value.strip()
+    if key == "group_create_token":
+        if value is None:
+            return ""
+        if not isinstance(value, str):
+            raise ValueError("建群口令必须是字符串")
+        value = value.strip()
+        if len(value) > 256:
+            raise ValueError("建群口令不能超过 256 个字符")
+        if any(ord(c) < 0x20 or ord(c) == 0x7f for c in value):
+            raise ValueError("建群口令不能包含控制字符")
+        return value
     low, high = SETTING_BOUNDS[key]
     if isinstance(value, bool) or not isinstance(value, (int, float)) or int(value) != value:
         raise ValueError(f"{SETTING_LABELS[key]}必须是整数")

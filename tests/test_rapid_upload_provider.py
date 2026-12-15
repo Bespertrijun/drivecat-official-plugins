@@ -267,13 +267,14 @@ class RegisterAckTests(unittest.IsolatedAsyncioTestCase):
             self.reconciles += 1
         self.svc.hub.reconcile = fake_reconcile
         self.conn = RelayConnection(self.RELAY, lambda: None, lambda: [], self.svc.handle_challenge,
-                                    self.svc._on_rejected, self.log)
+                                    self.svc.on_register_rejected, self.log)   # 2.5：回调带 relay_url
 
     def states(self):
         return {sid: self.svc.public_view(rec)["state"] for sid, rec in self.svc.shares.items()}
 
     async def test_only_not_found_or_expired_marks_share_expired(self):
         self.conn.accepted.update(self.svc.shares)
+        self.conn._pending_shares.update(self.svc.shares)   # 2.5：只有本连接已发送待确认的 ID 才处理回执
         ack = {"type": "register_ack", "accepted": [self.OK], "rejected": [
             {"share_id": self.FULL, "reason": "too_many_shares"},
             {"share_id": self.GONE, "reason": "not_found_or_expired"},
@@ -327,6 +328,55 @@ class RegisterAckTests(unittest.IsolatedAsyncioTestCase):
         frames = [json.loads(f) for f in sink.frames]
         self.assertTrue(all(f["type"] == "unregister" and len(f["share_ids"]) <= 500 for f in frames))
         self.assertEqual(sum(len(f["share_ids"]) for f in frames), 1200)
+
+    def _reject(self, conn, share_id):
+        conn._dispatch(json.dumps({"type": "register_ack", "accepted": [],
+                                   "rejected": [{"share_id": share_id, "reason": "not_found_or_expired"}]}))
+
+    async def test_forged_or_unsent_register_ack_is_ignored(self):
+        """2.5：本连接没发送过 / 已不在待确认集合的 ID，伪造的 register_ack 绝不让普通分享失效。"""
+        self.assertEqual(self.conn._pending_shares, set())
+        self._reject(self.conn, self.GONE)
+        await asyncio.sleep(0)
+        self.assertEqual(self.svc.shares[self.GONE]["status"], "active")
+        self.assertEqual(self.reconciles, 0)
+
+    async def test_cross_relay_register_ack_is_ignored(self):
+        """2.5：其他 Relay 的连接即使登记过同名 ID，其拒绝回执也不能让本 Relay 的分享失效。"""
+        other = RelayConnection("wss://relay-b.example", lambda: None, lambda: [], self.svc.handle_challenge,
+                                self.svc.on_register_rejected, self.log)
+        self.assertNotEqual(other.relay_url, self.svc.shares[self.GONE]["relay_url"])
+        other._pending_shares.add(self.GONE)
+        self._reject(other, self.GONE)
+        await asyncio.sleep(0)
+        self.assertEqual(self.svc.shares[self.GONE]["status"], "active")
+        self.assertEqual(self.reconciles, 0)
+        self.svc.on_register_rejected("", self.GONE, "not_found_or_expired")      # 缺 relay 同样拒绝
+        self.assertEqual(self.svc.shares[self.GONE]["status"], "active")
+
+    async def test_unregister_clears_pending_share(self):
+        """2.5：unregister() 同步作废待确认记录，之后迟到的拒绝回执不生效。"""
+        self.conn._ws = _FrameSink()
+        self.conn._pending_shares.add(self.GONE)
+        await self.conn.unregister([self.GONE])
+        self.assertNotIn(self.GONE, self.conn._pending_shares)
+        self._reject(self.conn, self.GONE)
+        await asyncio.sleep(0)
+        self.assertEqual(self.svc.shares[self.GONE]["status"], "active")
+
+    async def test_valid_pending_rejection_applies_exactly_once(self):
+        """2.5：本连接待确认的合法拒绝正常生效，并且单次消费：重复回执不再处理。"""
+        self.conn._pending_shares.add(self.GONE)
+        self._reject(self.conn, self.GONE)
+        await asyncio.sleep(0)
+        self.assertEqual(self.svc.shares[self.GONE]["status"], "expired")
+        self.assertNotIn(self.GONE, self.conn._pending_shares)
+        self.assertEqual(self.reconciles, 1)
+        self.svc.shares[self.GONE]["status"] = "active"
+        self._reject(self.conn, self.GONE)
+        await asyncio.sleep(0)
+        self.assertEqual(self.svc.shares[self.GONE]["status"], "active")
+        self.assertEqual(self.reconciles, 1)
 
 
 
