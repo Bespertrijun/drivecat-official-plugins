@@ -10,7 +10,7 @@
   <main id="app">
     <header class="page-header">
       <h1>qB 种子清理</h1>
-      <p class="hint">所选 Watcher 的关联任务全部成功、qB 下载完成并通过安静期后，移除种子任务，保留下载数据。</p>
+      <p class="hint">所选 Watcher 的关联任务全部成功、qB 下载完成并通过安静期后，移除种子任务。默认保留下载数据，可在下方显式开启同时删除。</p>
     </header>
 
     <form id="settings-form" novalidate>
@@ -78,7 +78,42 @@
             <span class="sr-only">操作</span>
           </div>
           <div id="mapping-list" class="mapping-list" aria-live="polite"></div>
-          <p class="field-hint mapping-example">例如：DriveCat <code>/downloads</code> → qB <code>/data</code>。按完整路径关联多文件任务；未纳入 Watcher 的字幕等文件不阻止清理。</p>
+          <p class="field-hint mapping-example">例如：DriveCat <code>/downloads</code> → qB <code>/data</code>。按完整路径关联多文件任务；未纳入 Watcher 的字幕等文件不阻止清理（开启删除下载数据时除外）。</p>
+        </div>
+      </section>
+
+      <section class="card" aria-labelledby="policy-title">
+        <div class="card-head"><h2 id="policy-title">关联与清理策略</h2></div>
+        <div class="card-body">
+          <label class="switch-label policy-switch">
+            <input type="checkbox" id="enable-inode">
+            <span>启用硬链接 Inode 关联</span>
+          </label>
+          <p class="field-hint">适用于 MoviePilot 等把 qB 下载文件硬链接并改名到 Watcher 目录的用法。路径映射只需填写 qB 下载目录的对照，例如 DriveCat <code>/watcher1/1</code> → qB <code>/download/1</code>。上传前由 <code>before_upload</code> 记录 inode；未记录到时用在 qB 全部种子中唯一的（大小, 修改时间）精确指纹兜底，不唯一则停下等待人工检查；指纹关联的种子只移除、不删数据。</p>
+
+          <label class="switch-label policy-switch">
+            <input type="checkbox" id="delete-files">
+            <span>移除种子时同时删除 qB 下载数据（deleteFiles=true）</span>
+          </label>
+          <div id="delete-risk" class="risk-box" hidden>
+            <p><strong>风险提示：开启后会删除 qB 下载目录中的原始文件。</strong>删除前强制检查：</p>
+            <ul>
+              <li>整包覆盖：种子内每个有效文件都必须已关联到成功的上传任务（覆盖全部启用的上传目标），缺一个都不删。只跳过 qB 未勾选下载、0 字节和 padding 文件、所有相关 Watcher 都会排除的文件（与 DriveCat 相同：逗号分隔、只匹配文件名、区分大小写），以及下方的忽略后缀。</li>
+              <li>辅种共用：当前种子的全部有效文件都被 qB 中其他种子引用时，只移除种子、保留数据；只共用部分文件时停止并转为「需要检查」。</li>
+              <li>不支持识别放在其他目录的软链接辅种；重新添加的种子、上传之后才添加的辅种（任务早于种子添加时间）需人工确认。</li>
+            </ul>
+            <div class="control-group">
+              <label for="ignore-extensions">忽略文件后缀（逗号分隔）</label>
+              <input type="text" id="ignore-extensions" spellcheck="false" autocomplete="off">
+              <p class="field-hint">这些后缀的文件不要求上传即可随种子删除。默认不含外挂字幕（.ass / .srt 等），避免未上传的字幕被删。</p>
+            </div>
+          </div>
+
+          <div class="control-group tags-group">
+            <label for="required-tags">仅清理含指定 Tag 的种子（可选）</label>
+            <input type="text" id="required-tags" placeholder="例如 已链接-*" spellcheck="false" autocomplete="off">
+            <p class="field-hint">逗号分隔，任一 Tag 命中任一规则即可；支持 <code>*</code> 通配符。留空表示不按 Tag 限制。</p>
+          </div>
         </div>
       </section>
 
@@ -97,6 +132,7 @@
           <button class="btn btn-secondary" id="btn-clear" type="button">清理完成历史</button>
         </div>
         <p id="monitor-summary" role="status"></p>
+        <p id="inode-probe" class="field-hint"></p>
         <pre id="mapping-result"></pre>
         <div id="task-list"></div>
         <div class="footer-actions"><button class="btn btn-secondary" id="btn-prev" type="button">上一页</button><button class="btn btn-secondary" id="btn-next" type="button">下一页</button></div>

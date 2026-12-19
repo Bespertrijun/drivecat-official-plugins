@@ -98,6 +98,15 @@
     return result
   }
 
+  function splitList(value) {
+    return String(value || '').split(',').map(function (item) { return item.trim() }).filter(Boolean)
+  }
+
+  function toggleRisk() {
+    $('delete-risk').hidden = !$('delete-files').checked
+    DriveCat.resize()
+  }
+
   function collect() {
     var timeout = parseInt($('timeout-seconds').value, 10)
     if (!isFinite(timeout)) timeout = 5
@@ -114,6 +123,10 @@
       watcher_ids: Array.from(document.querySelectorAll('#watcher-list input:checked')).map(function (el) { return Number(el.value) }),
       poll_seconds: Number($('poll-seconds').value),
       quiet_seconds: Number($('quiet-seconds').value),
+      enable_inode: $('enable-inode').checked,
+      delete_files: $('delete-files').checked,
+      ignore_extensions: splitList($('ignore-extensions').value),
+      required_tags: splitList($('required-tags').value),
     }
   }
 
@@ -136,6 +149,11 @@
     state.watcherIds = config.watcher_ids || []
     document.querySelectorAll('#watcher-list input').forEach(function (el) { el.checked = state.watcherIds.indexOf(Number(el.value)) >= 0 })
     renderMappings(config.path_mappings)
+    $('enable-inode').checked = !!config.enable_inode
+    $('delete-files').checked = !!config.delete_files
+    $('ignore-extensions').value = (config.ignore_extensions || []).join(', ')
+    $('required-tags').value = (config.required_tags || []).join(', ')
+    toggleRisk()
   }
 
   function setBusy(buttonId, busy) {
@@ -162,7 +180,8 @@
     DriveCat.api('POST', '/qb-cleanup/config', config)
       .then(function (res) {
         if (res && res.config) fill(res.config)
-        setStatus('已保存', 'ok')
+        var warnings = (res && res.warnings) || []
+        setStatus(warnings.length ? '已保存。提示：' + warnings.join('；') : '已保存', warnings.length ? 'warn' : 'ok')
         DriveCat.toast('qB 清理设置已保存', 'success')
       })
       .catch(function (e) {
@@ -214,12 +233,22 @@
   }
 
   var offset = 0
-  var labels = { waiting_download: '等待下载完成', waiting_upload: '等待上传完成', quiet: '安静期', deleting: '确认删除结果', needs_inspection: '需要检查', completed: '已完成', cancelled: '已取消', out_of_scope: '已不在所选范围' }
+  var labels = { waiting_download: '等待下载完成', waiting_upload: '等待上传完成', quiet: '安静期', deleting: '确认删除结果', needs_inspection: '需要检查', completed: '已完成', cancelled: '已取消', out_of_scope: '已不在所选范围', removed_externally: '已由外部移除' }
+  var terminal = { completed: true, cancelled: true, removed_externally: true }
+  var matchLabels = { path: '路径 ✓', inode: 'Inode ✓', fingerprint: '指纹 ✓', no_inode: '缺少 Inode', unmapped: '无映射', unmatched: '未命中' }
+  function probeText(probe, count) {
+    probe = probe || {}
+    var text = 'Inode 采集自检：before_upload 回调 ' + (probe.calls || 0) + ' 次，成功 ' + (probe.captured || 0) + ' 次，已建档 ' + (count || 0) + ' 条'
+    if (probe.missed) text += '，未采集 ' + probe.missed + ' 次（最近原因：' + (probe.last_miss_reason || '未知') + '）'
+    if (probe.last_at) text += ' · 最近回调 ' + new Date(probe.last_at * 1000).toLocaleString()
+    return text
+  }
   function refreshStatus() {
     return DriveCat.api('GET', '/qb-cleanup/status?limit=100&offset=' + offset).then(function (res) {
       var retry = res.retry || {}
       $('monitor-summary').textContent = '数据库 ' + (res.bytes / 1024).toFixed(1) + ' KB · ' + Object.keys(res.counts || {}).map(function (k) { return (labels[k] || k) + ' ' + res.counts[k] }).join(' / ') +
         (res.error ? ' · ' + res.error : '') + (retry.error ? ' · ' + (retry.paused ? '需要检查：' : '等待重试：') + retry.error + (retry.next_retry_at ? '，下次 ' + new Date(retry.next_retry_at * 1000).toLocaleString() : '') : '')
+      $('inode-probe').textContent = $('enable-inode').checked || (res.hook_probe && res.hook_probe.calls) ? probeText(res.hook_probe, res.inode_count) : ''
       var list = $('task-list')
       list.replaceChildren()
       ;(res.rows || []).forEach(function (row) {
@@ -230,7 +259,7 @@
         var detail = document.createElement('p')
         detail.textContent = row.reason + ' · 关联任务 ' + row.task_count + ' · 上次检查 ' + new Date((row.last_observed_at || row.updated) * 1000).toLocaleString()
         item.append(title, detail)
-        if (row.status !== 'completed' && row.status !== 'cancelled') {
+        if (!terminal[row.status]) {
           var cancel = document.createElement('button')
           cancel.type = 'button'; cancel.className = 'btn btn-secondary'; cancel.textContent = '取消此代际清理'
           cancel.addEventListener('click', function () { action(cancel, '/cancel/' + row.key) })
@@ -251,10 +280,20 @@
     button.disabled = true
     return DriveCat.api('POST', '/qb-cleanup' + path).then(function (res) {
       if (path === '/mapping/check') {
-        $('mapping-result').textContent = res.ok ? (res.partial ? '仅显示部分样本；未命中不代表完整扫描结果。\n' : '') + (res.samples || []).map(function (s) { return s.local_path + ' → ' + (s.qb_path || '无映射') + (s.matched ? ' ✓' : ' 未命中') }).join('\n') || '暂无所选 Watcher 的任务样本' : res.error
+        $('mapping-result').textContent = res.ok ? mappingText(res) : res.error
       }
       return refreshStatus()
     }).catch(function (e) { setStatus(e.message, 'err') }).finally(function () { button.disabled = false; DriveCat.resize() })
+  }
+  function mappingText(res) {
+    var lines = (res.samples || []).map(function (s) {
+      var kind = s.match_kind || (s.matched ? 'path' : (s.qb_path ? 'unmatched' : 'unmapped'))
+      return s.local_path + ' → ' + (s.qb_path || '—') + ' · ' + (matchLabels[kind] || kind)
+    })
+    ;(res.diagnostics || []).forEach(function (d) { lines.push('种子 ' + (d.name || d.hash) + '：' + d.reason) })
+    var head = res.partial ? '仅显示部分样本（最新 100 条任务 × 前 40 个种子）；未命中不代表完整扫描结果。\n' : ''
+    if (res.enable_inode) head += probeText(res.hook_probe, res.inode_count) + '\n'
+    return head + (lines.join('\n') || '暂无所选 Watcher 的任务样本')
   }
   function loadWatchers() {
     return DriveCat.api('GET', '/qb-cleanup/watchers').then(function (res) {
@@ -301,6 +340,7 @@
       save()
     })
     $('btn-add-mapping').addEventListener('click', function () { addMappingRow() })
+    $('delete-files').addEventListener('change', toggleRisk)
     $('btn-test').addEventListener('click', test)
     $('btn-check').addEventListener('click', function () { action(this, '/check') })
     $('btn-clear').addEventListener('click', function () { action(this, '/history/clear') })

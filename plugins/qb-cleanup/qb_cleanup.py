@@ -1,5 +1,9 @@
-"""qBittorrent cleanup: exact file matching, with no downloaded-data deletion."""
+"""qBittorrent cleanup helpers: path mapping, host-identical exclude rules and the qB WebUI client.
 
+Downloaded data is only deleted when the caller explicitly passes ``delete_files=True``.
+"""
+
+import fnmatch
 import http.cookiejar
 import json
 import re
@@ -27,10 +31,86 @@ def mapped_path(local_path, mappings):
     return None
 
 
+def qb_to_local_paths(qb_path, mappings):
+    """Reverse mapping: every DriveCat path for the longest matching qB prefix (more than one = ambiguous).
+
+    Only round-trip consistent results count: with nested mappings (/dl -> /data, /dl/special -> /extra) the
+    reverse of /data/special/a.mkv is /dl/special/a.mkv, which is really qB's /extra/a.mkv, so it is dropped.
+    """
+    path = PurePosixPath(absolute_path(qb_path))
+    best, result = -1, []
+    for mapping in mappings:
+        source = PurePosixPath(mapping["qb_path"])
+        if not path.is_relative_to(source):
+            continue
+        depth = len(source.parts)
+        local = (PurePosixPath(mapping["local_path"]) / path.relative_to(source)).as_posix()
+        if depth > best:
+            best, result = depth, [local]
+        elif depth == best and local not in result:
+            result.append(local)
+    return [local for local in result if mapped_path(local, mappings) == path.as_posix()]
+
+
+# Default extra skips for the whole-torrent check. External subtitles are deliberately absent: a subtitle that
+# MoviePilot did not link would otherwise be deleted without ever being uploaded.
+DEFAULT_IGNORE_EXTENSIONS = (".nfo", ".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp", ".txt", ".url",
+                             ".html", ".htm", ".sfv", ".md5", ".torrent")
+
+
+def normalize_extensions(values):
+    result = []
+    for value in values or []:
+        if not isinstance(value, str):
+            raise ValueError("忽略后缀必须是文本")
+        value = value.strip().lower()
+        if not value:
+            continue
+        if "/" in value or "\\" in value or "\x00" in value:
+            raise ValueError("忽略后缀不能包含路径分隔符")
+        if not value.startswith("."):
+            value = "." + value
+        if value != "." and value not in result:
+            result.append(value)
+    return result
+
+
+def watcher_patterns(value):
+    """Exactly the host watcher: comma separated, stripped, empty parts dropped (no newline splitting)."""
+    if not isinstance(value, str) or not value:
+        return []
+    return [part.strip() for part in value.split(",") if part.strip()]
+
+
+def watcher_excludes(path, patterns):
+    """Exactly the host watcher: basename only, fnmatch.fnmatch (case-sensitive on Linux)."""
+    name = PurePosixPath(path).name
+    return any(fnmatch.fnmatch(name, pattern) for pattern in patterns)
+
+
+def parse_tags(value):
+    if not isinstance(value, str):
+        return []
+    return [tag.strip() for tag in value.split(",") if tag.strip()]
+
+
+def tag_matches(tags, patterns):
+    """Empty whitelist allows everything; otherwise any tag must match any pattern (exact or fnmatchcase)."""
+    if not patterns:
+        return True
+    return any(fnmatch.fnmatchcase(tag, pattern) for tag in tags for pattern in patterns)
+
+
 class QbError(RuntimeError):
-    def __init__(self, message, permanent=False):
+    def __init__(self, message, permanent=False, status=None):
         super().__init__(message)
         self.permanent = permanent
+        self.status = status  # HTTP status code, when qB answered at all.
+
+
+def torrent_vanished(exc):
+    """qB answers 404 for a hash it no longer has: a torrent removed between two API calls, not a broken setup."""
+    return isinstance(exc, QbError) and exc.status == 404
 
 
 def valid_hash(value):
@@ -84,7 +164,7 @@ class QbClient:
                 self.login()
                 return self.request(endpoint, data, query, _reauth=False)
             raise QbError(f"qB 返回 HTTP {exc.code}，请检查地址、认证及 WebUI 访问限制",
-                          permanent=300 <= exc.code < 500 and exc.code not in (408, 429)) from None
+                          permanent=300 <= exc.code < 500 and exc.code not in (408, 429), status=exc.code) from None
         except (OSError, urllib.error.URLError) as exc:
             reason = getattr(exc, "reason", exc)
             if isinstance(reason, ssl.SSLCertVerificationError):
@@ -109,9 +189,10 @@ class QbClient:
             raise QbError("qB 返回了无效列表")
         return value
 
-    def remove(self, hashes):
+    def remove(self, hashes, delete_files=False):
         if hashes:
-            # Never accept 'all', and never ask qB to delete downloaded data.
+            # Never accept 'all'. Downloaded data is kept unless the caller explicitly asks for deletion.
             if not all(valid_hash(h) for h in hashes):
                 raise QbError("无效种子 hash")
-            self.request("torrents/delete", {"hashes": "|".join(hashes), "deleteFiles": "false"})
+            self.request("torrents/delete", {"hashes": "|".join(hashes),
+                                             "deleteFiles": "true" if delete_files is True else "false"})

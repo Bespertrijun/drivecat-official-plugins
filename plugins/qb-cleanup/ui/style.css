@@ -243,3 +243,10 @@ input:focus-visible { outline: 2px solid var(--dc-primary); outline-offset: 2px;
 .task-row { padding: 12px 0; border-bottom: 1px solid var(--border, #ddd); overflow-wrap: anywhere; }
 .task-row p { margin: 6px 0; }
 #mapping-result { white-space: pre-wrap; overflow-wrap: anywhere; }
+.policy-switch { margin-top: 4px; white-space: normal; }
+.risk-box { margin: 10px 0 16px; padding: 12px 14px; border: 1px solid var(--dc-error, #d03050); border-radius: 8px; font-size: 13px; }
+.risk-box p, .risk-box li { line-height: 1.55; }
+.risk-box ul { margin: 6px 0 12px; padding-left: 18px; }
+.risk-box[hidden] { display: none; }
+.tags-group { margin-top: 14px; }
+.status.warn { color: var(--dc-warning, #b7791f); }
