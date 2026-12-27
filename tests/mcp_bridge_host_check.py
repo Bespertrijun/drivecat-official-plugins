@@ -8,7 +8,9 @@ DRIVECAT_BACKEND=/path/to/DriveCat/backend /path/to/DriveCat/backend/.venv/bin/p
 - 真实 EventBus：emit_hook（宿主业务代码发事件的同一入口）→ 长轮询收到；吊销后退订；
 - 真实 PluginContext 阶段 1 方法 + SQLite 表（网盘、同步 / 监控规则、批次、自定义任务、日志文件）；
 - 二次确认在真实宿主上执行（镜像同步、启用删本地文件的监控规则、删除网盘文件）；
-- context.revoke() 之后工具调用一律 403。
+- context.revoke() 之后工具调用一律 403；
+- 真实 create_app() + PluginManager 同时加载桥接和一个测试插件：查看 / 调用 / 启停、流式中止、plugin_api=False、
+  context.events.emit → 长轮询。
 """
 
 import asyncio
@@ -16,6 +18,7 @@ import importlib.util
 import json
 import logging
 import os
+import shutil
 import sys
 import tempfile
 import unittest
@@ -34,6 +37,7 @@ from sqlalchemy import create_engine  # noqa: E402
 from sqlalchemy.orm import sessionmaker  # noqa: E402
 from sqlalchemy.pool import StaticPool  # noqa: E402
 
+from app import config as host_config, create_app  # noqa: E402
 from app.auth.service import AuthService  # noqa: E402
 from app.core import scheduler as scheduler_core  # noqa: E402
 from app.core.drive_health import get_drive_health  # noqa: E402
@@ -49,6 +53,7 @@ from app.models.watch import WatchRule  # noqa: E402
 from app.plugin.base import PluginContext  # noqa: E402
 from app.plugin.events import get_event_bus  # noqa: E402
 from app.plugin.hooks import HookDispatcher  # noqa: E402
+from app.plugin.manager import PluginManager  # noqa: E402
 from app.plugin.plugin_log import plugin_logger  # noqa: E402
 
 sys.path.insert(0, str(ROOT))
@@ -302,8 +307,9 @@ class RealHostTests(unittest.IsolatedAsyncioTestCase):
         state = r.json()
         self.assertTrue(state["public_routes"])
         self.assertEqual(state["missing_capabilities"], [])
-        self.assertEqual(state["host_api_version"], 2)
-        self.assertEqual(state["subscribed"], ["after_folder_transfer", "after_sync", "on_error", "on_startup"])
+        self.assertEqual(state["host_api_version"], 3)
+        self.assertEqual(state["subscribed"],
+                         ["after_folder_transfer", "after_sync", "on_error", "on_startup", "plugin_event"])
         full = {"Authorization": f"Bearer {self.token()}"}
         self.assertEqual((await self.client.get(f"{BASE}/admin/state", headers=full)).status_code, 200)
         # /v1：DriveCat 的令牌不算数，桥接密钥不需要 DriveCat 登录
@@ -476,5 +482,262 @@ class RealHostTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(get_event_bus().has_subscribers("after_sync"))
 
 
+# 被桥接控制的测试插件：执行过的操作记在 log 里
+DEMO = '''
+from fastapi import APIRouter
+from fastapi.responses import StreamingResponse
+from pydantic import BaseModel
+
+from app.plugin.base import PluginInterface
+
+
+class Settings(BaseModel):
+    url: str
+    password: str = ""
+
+
+class Plugin(PluginInterface):
+    def get_meta(self):
+        return None
+
+    async def on_load(self, context):
+        self.context = context
+        self.log = log = []
+        router = APIRouter()
+
+        @router.get("/settings", summary="读取设置")
+        async def read():
+            return {"url": "http://qb:8080", "password": "hunter2", "need_password": True}
+
+        @router.put("/settings", summary="保存设置")
+        async def save(body: Settings):
+            log.append(body.model_dump())
+            context.events.emit("settings.saved", "设置已保存", level="warning", data={"url": body.url})
+            return {"saved": True}
+
+        @router.delete("/cache/{name:path}", status_code=204)
+        async def clear(name: str):
+            log.append("clear " + name)
+
+        @router.post("/run")
+        async def run():
+            async def steps():
+                log.append("generator ran")
+                yield "data: 1\\n\\n"
+            return StreamingResponse(steps(), media_type="text/event-stream")
+
+        @router.post("/export-key", openapi_extra={"plugin_api": False})
+        async def export_key():
+            log.append("export")
+
+        context.register_router(router)
+
+    async def on_unload(self):
+        pass
+'''
+
+
+class DevrtParityTests(unittest.TestCase):
+    """DevRT 的 call_plugin_api 参数校验要和真实宿主一致：在 DevRT 能调通的，到宿主也要能调通。"""
+
+    def test_same_arguments_are_accepted_and_rejected(self):
+        from app.plugin import context_plugins as host
+        from devrt.mock_host import check_call_arguments
+
+        def on_host(path, query, body, timeout):
+            host._check_path(path), host._check_query(query), host._encode_body(body), host._check_timeout(timeout)
+
+        good = {"path": "/a", "query": None, "body": None, "timeout": 30}
+        cases = {
+            "path": ["", "/", "/a/b%2Fc", "/中文%20名", "/a..b", "a", None, 5, "/a?x=1", "/a#b", "/a%0Ab", "/a\u2028b",
+                     "/../b", "/a/%2e%2e/b", "/a\\..\\b"],
+            "query": [{}, {"a": 1, "b": True, "c": None, "d": ["x", 2]}, {"a": (1, 2)}, [], "a=1", {"a": {"b": 1}},
+                      {"a": [None]}, {"a": [[1]]}],
+            "body": [{}, [], "text", 0, False, {"a": (1, 2)}, {"a": float("nan")}, {"a": object()}, {"a": b"x"},
+                     "x" * (512 * 1024 - 2), "x" * (512 * 1024 - 1)],
+            "timeout": [1, 60, 1.5, 0.9, 61, True, "30", None, float("nan")],
+        }
+        for name, values in cases.items():
+            for value in values:
+                outcomes = []
+                for check in (on_host, check_call_arguments):
+                    try:
+                        check(**{**good, name: value})
+                        outcomes.append("ok")
+                    except ValueError:
+                        outcomes.append("rejected")
+                self.assertEqual(outcomes[0], outcomes[1], f"{name}={str(value)[:40]!r}")
+
+
+class TwoPluginTests(unittest.IsolatedAsyncioTestCase):
+    """真实 create_app() 和 PluginManager，两个插件都从磁盘加载。"""
+
+    async def asyncSetUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        root = Path(temp.name)
+        engine = create_engine("sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool)
+        Base.metadata.create_all(engine)
+        self.addCleanup(engine.dispose)
+        factory = sessionmaker(bind=engine, autocommit=False, autoflush=False)
+        with factory() as db:
+            db.add(User(username="admin", hashed_password="x"))
+            db.commit()
+
+        def install(directory, manifest):
+            directory.mkdir(parents=True, exist_ok=True)
+            (directory / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+
+        source = ROOT / "plugins/mcp-bridge"
+        shutil.copytree(source, root / "plugins/bridge", ignore=shutil.ignore_patterns("__pycache__"))
+        manifest = json.loads((source / "manifest.json").read_text(encoding="utf-8"))
+        install(root / "plugins/bridge", {**manifest, "version": "0.0.1"})
+        install(root / "plugins/demo", {
+            "name": "测试插件", "version": "1.2.3", "author": "t", "description": "d", "hooks": [], "source": "community",
+            "permissions": ["plugin.read", "plugin.call"], "entry": "main.Plugin", "source_url": "https://e.test/demo"})
+        (root / "plugins/demo/main.py").write_text(DEMO, encoding="utf-8")
+        for name in [m for m in sys.modules if m.startswith("mcpbridge_")]:
+            del sys.modules[name]  # 别的用例从仓库目录导入过，这里要用复制出来的
+
+        dist = root / "dist"
+        dist.mkdir()
+        (dist / "index.html").write_text("<title>spa</title>", encoding="utf-8")
+        settings = SimpleNamespace(plugin=SimpleNamespace(plugins_dir=str(root / "plugins"),
+                                                          data_dir=str(root / "plugin_data")))
+        # create_app 会对数据库跑迁移、按配置写日志文件：不能碰 DRIVECAT_BACKEND 的真实数据
+        with mock.patch.dict(os.environ, {"FRONTEND_DIST": str(dist)}), mock.patch("app.get_engine", lambda: engine), \
+                mock.patch("app._run_alembic_migrations"), mock.patch("app.setup_logging"):
+            self.app = create_app()
+
+        def db_override():
+            with factory() as db:
+                yield db
+
+        self.app.dependency_overrides[get_db] = db_override
+        with mock.patch("app.config.get_settings", lambda: settings):
+            self.manager = PluginManager(factory, app=self.app)
+        patcher = mock.patch("app.plugin.manager._instance", self.manager)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        get_event_bus().reset()
+        self.addCleanup(get_event_bus().reset)
+        await self.manager.load_all()
+        self.addAsyncCleanup(self.manager.unload_all)
+        self.demo_id = next(i for i in self.manager.plugin_ids() if i != PLUGIN_ID)
+        self.client = httpx.AsyncClient(transport=httpx.ASGITransport(app=self.app), base_url="http://dc.test")
+        self.addAsyncCleanup(self.client.aclose)
+        self.h = await self.new_key({"plugin_read": True, "plugin_control": True})
+
+    @property
+    def demo(self):
+        return self.manager._plugins[self.demo_id][1]
+
+    async def new_key(self, tiers):
+        token = AuthService.create_access_token({"sub": "admin", "scope": "plugin", "plugin_id": PLUGIN_ID},
+                                                timedelta(minutes=5))
+        r = await self.client.post(f"{BASE}/admin/keys", headers={"Authorization": f"Bearer {token}"},
+                                   json={"name": "k", "tiers": tiers})
+        self.assertEqual(r.status_code, 200, r.text)
+        return {"Authorization": "Bearer " + r.json()["secret"]}
+
+    async def tool(self, name, status=200, headers=None, **args):
+        r = await self.client.post(f"{BASE}/v1/tools/{name}", headers=headers or self.h, json=args)
+        self.assertEqual(r.status_code, status, r.text)
+        body = r.json()
+        return body["result"] if status == 200 else body["error"]["message"]
+
+    async def write(self, method, path, status=200, **args):
+        return await self.tool("call_plugin_api", status, plugin_id=self.demo_id, method=method, path=path, **args)
+
+    async def events(self, headers=None, **params):
+        r = await self.client.get(f"{BASE}/v1/events", headers=headers or self.h, params=params)
+        self.assertEqual(r.status_code, 200, r.text)
+        return r.json()
+
+    async def test_view_and_call_the_other_plugin(self):
+        plugins = {p["plugin_id"]: p for p in (await self.tool("list_plugins"))["plugins"]}
+        self.assertEqual(set(plugins), {PLUGIN_ID, self.demo_id})
+        self.assertTrue(plugins[PLUGIN_ID]["is_self"] and plugins[PLUGIN_ID]["is_loaded"])
+        self.assertEqual(plugins[PLUGIN_ID]["route_count"], 0)  # 桥接的管理接口都不对其他插件开放
+        self.assertEqual((plugins[self.demo_id]["name"], plugins[self.demo_id]["route_count"]), ("测试插件", 4))
+        apis = (await self.tool("list_plugin_apis", plugin_id=self.demo_id))["apis"]
+        self.assertEqual({(a["method"], a["path"], a["summary"]) for a in apis},
+                         {("GET", "/settings", "读取设置"), ("PUT", "/settings", "保存设置"),
+                          ("DELETE", "/cache/{name}", "clear"), ("POST", "/run", "run")})
+        detail = (await self.tool("list_plugin_apis", plugin_id=self.demo_id, path="/settings"))["apis"]
+        self.assertEqual(set(detail[1]["body_schema"]["properties"]), {"url", "password"})
+        self.assertEqual(detail[1]["body_schema"]["properties"]["password"]["type"], "string")
+
+        read = await self.tool("read_plugin_api", plugin_id=self.demo_id, path="/settings")
+        self.assertEqual((read["status_code"], read["data"]),
+                         (200, {"url": "http://qb:8080", "password": "<redacted>", "need_password": True}))
+        self.assertIn("占位内容", await self.write("PUT", "/settings", 400, body=read["data"]))
+        self.assertEqual(self.demo.log, [])
+        saved = await self.write("PUT", "/settings", body={"url": "http://new", "password": "p"})
+        self.assertEqual((saved["ok"], saved["data"]), (True, {"saved": True}))
+        self.assertIsNone((await self.write("DELETE", "/cache/%E7%94%B5%E5%BD%B1%2Fa"))["data"])
+        self.assertEqual(self.demo.log, [{"url": "http://new", "password": "p"}, "clear 电影/a"])
+        invalid = await self.write("PUT", "/settings", body={})
+        self.assertEqual((invalid["ok"], invalid["status_code"]), (False, 422))
+        self.assertNotIn("before_execution", invalid)
+        await self.write("PUT", "/nope", 404, body={})
+        await self.write("POST", "/settings", 409, body={})
+
+        # 流式接口在生成器开始之前就中止；标了 plugin_api=False 的接口、桥接自己的接口都调不到
+        self.demo.log.clear()
+        self.assertIn("流式或二进制", await self.write("POST", "/run", 501))
+        self.assertIn("不允许跨插件调用", await self.write("POST", "/export-key", 403))
+        await self.tool("read_plugin_api", 403, plugin_id=PLUGIN_ID, path="/admin/state")
+        self.assertEqual(self.demo.log, [])
+
+    async def test_other_plugins_cannot_reach_the_bridge_admin_routes(self):
+        ctx = self.demo.context
+        self.assertEqual(await ctx.list_plugin_routes(PLUGIN_ID), [])
+        for method, path, body in [("GET", "/admin/state", None), ("GET", "/admin/audit", None),
+                                   ("POST", "/admin/keys", {"name": "x", "tiers": {"delete": True}})]:
+            with self.assertRaises(PermissionError):
+                await ctx.call_plugin_api(PLUGIN_ID, method, path, body=body)
+        with self.assertRaises(LookupError):
+            await ctx.call_plugin_api(PLUGIN_ID, "GET", "/v1/ping")
+
+    async def test_disable_and_enable(self):
+        off = await self.tool("set_plugin_enabled", plugin_id=self.demo_id, enabled=False)
+        self.assertEqual(off, {"plugin_id": self.demo_id, "is_enabled": False, "is_loaded": False, "changed": True})
+        self.assertIn("没有启用", await self.write("DELETE", "/cache/a", 409))
+        on = await self.tool("set_plugin_enabled", plugin_id=self.demo_id, enabled=True)
+        self.assertEqual((on["is_loaded"], on["changed"]), (True, True))
+        self.assertTrue((await self.write("DELETE", "/cache/a"))["ok"])
+        self.assertIn("不能停用自己", await self.tool("set_plugin_enabled", 403, plugin_id=PLUGIN_ID, enabled=False))
+        self.assertTrue((await self.client.get(f"{BASE}/v1/ping", headers=self.h)).json()["ok"])
+
+    async def test_emitted_events_reach_the_long_poll(self):
+        cursor = (await self.events())["next_after"]
+        waiter = asyncio.create_task(self.events(after=cursor, wait=10))
+        await asyncio.sleep(0.1)
+        self.assertFalse(waiter.done())
+        self.demo.context.events.emit("task.failed", "3 个任务失败", level="error", data={"ids": [1, 2, 3]})
+        page = await asyncio.wait_for(waiter, 5)
+        event, = page["events"]
+        self.assertEqual((event["kind"], event["summary"], event["wake"], event["ai_related"]),
+                         (f"plugin:{self.demo_id}:task.failed", "[测试插件] 3 个任务失败", True, False))
+        self.assertEqual(event["data"], {"plugin_id": self.demo_id, "plugin_name": "测试插件", "kind": "task.failed",
+                                         "summary": "3 个任务失败", "level": "error", "wake": True,
+                                         "data": {"ids": [1, 2, 3]}})
+        old = await self.new_key({"read": True})
+        stripped, = (await self.events(old, after=cursor, wait=0))["events"]
+        self.assertEqual((stripped["wake"], stripped["data"]), (False, {}))
+        # AI 调用写接口引出的事件标 ai_related；一小时内第 4 条不再唤醒
+        for i in range(3):
+            await self.write("PUT", "/settings", body={"url": f"http://{i}"})
+        got = []
+        while len(got) < 3:
+            page = await self.events(after=page["next_after"], wait=5)
+            got += page["events"]
+        self.assertEqual([(e["wake"], e["ai_related"]) for e in got], [(True, True), (True, True), (False, True)])
+
+
 if __name__ == "__main__":
-    unittest.main()
+    # 宿主没配 secret_key 时会读写 data/.secret_key；检查脚本不碰真实的 data 目录
+    with tempfile.TemporaryDirectory() as secret_dir:
+        host_config.SECRET_KEY_FILE = Path(secret_dir) / ".secret_key"
+        unittest.main()

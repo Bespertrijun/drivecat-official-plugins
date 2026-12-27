@@ -9,8 +9,12 @@ PermissionError / RuntimeError），数据是写死的示例，可在测试里�
 import asyncio
 import copy
 import itertools
+import json
+import re
+import unicodedata
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Dict, List, Optional
+from urllib.parse import unquote
 
 
 def _iso(dt: datetime) -> str:
@@ -22,6 +26,36 @@ def _now() -> datetime:
 
 
 RETRY_MESSAGE = "手动重试，等待排队"  # 同宿主 task_retry.RETRY_MESSAGE
+
+
+def check_call_arguments(path: Any, query: Any, body: Any, timeout: Any) -> tuple:
+    """call_plugin_api 的参数校验，规则同宿主 plugin/context_plugins.py；返回 (解码后的 path, query, body)。"""
+    if not isinstance(path, str) or (path and not path.startswith("/")):
+        raise ValueError("path 必须是以 / 开头的插件内路径")
+    if "?" in path or "#" in path:
+        raise ValueError("path 不能带 ? 或 #，查询参数请用 query 传")
+    decoded = unquote(path)
+    if any(unicodedata.category(ch) in ("Cc", "Zl", "Zp") for ch in decoded):
+        raise ValueError("path 不能包含控制字符或换行")
+    if ".." in decoded.replace("\\", "/").split("/"):
+        raise ValueError("path 不能包含 .. 路径段")
+    if query is not None and not isinstance(query, dict):
+        raise ValueError("query 必须是对象")
+    query = {str(key): value for key, value in (query or {}).items() if value is not None}
+    for value in query.values():
+        if not all(isinstance(v, (str, int, float)) for v in (value if isinstance(value, (list, tuple)) else [value])):
+            raise ValueError("query 的值只能是字符串、数字、布尔值或它们的列表")
+    if body is not None:
+        try:
+            text = json.dumps(body, ensure_ascii=False, allow_nan=False)
+        except (TypeError, ValueError, RecursionError) as exc:
+            raise ValueError(f"body 不能转成 JSON：{exc}") from None
+        if len(text.encode("utf-8")) > 512 * 1024:
+            raise ValueError("body 超过 512 KiB 上限")
+        body = json.loads(text)
+    if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not 1 <= timeout <= 60:
+        raise ValueError("timeout 必须在 1 到 60 秒之间")
+    return decoded, query, body
 
 
 class MockHost:
@@ -112,6 +146,26 @@ class MockHost:
             {"id": "sync_1", "name": "同步：电影库", "kind": "sync", "trigger": "cron[minute='*/30']",
              "paused": False, "last_run_at": None, "last_error": None},
         ]
+        # 其他插件及其接口，给 call_plugin_api 等用。接口的 reply 可以是 (状态码, 响应内容)、要抛出的异常，
+        # 或者 callable(query, body) → 前两种之一
+        self.plugins = [
+            self._plugin("a1b2c3d4e5f60718", "示例下载器", "1.2.0", True),
+            self._plugin("0f1e2d3c4b5a6978", "示例通知", "0.3.1", False),
+        ]
+        item_id = {"name": "task_id", "required": True, "schema": {"type": "integer"}}
+        self.plugin_routes: Dict[str, List[Dict[str, Any]]] = {
+            "a1b2c3d4e5f60718": [
+                self._route("GET", "/tasks", "下载任务列表", (200, {"tasks": [{"id": 1, "name": "a.mkv", "state": "下载中"}]}),
+                            query_params=[{"name": "state", "required": False, "schema": {"type": "string"}}]),
+                self._route("POST", "/tasks", "新建下载任务", lambda query, body: (200, {"id": 2, **(body or {})}),
+                            body_schema={"type": "object", "properties": {"url": {"type": "string"}},
+                                         "required": ["url"]}),
+                self._route("DELETE", "/tasks/{task_id}", "删除下载任务", (204, None), path_params=[item_id]),
+                self._route("GET", "/tasks/{task_id}/log", "实时日志",
+                            NotImplementedError("插件接口返回流式或二进制数据（text/event-stream），不支持跨插件调用"),
+                            path_params=[item_id]),
+            ],
+        }
         self._batch_seq = itertools.count(100)
         self._transfer_seq = itertools.count(500)
         self.event_publisher: Optional[Callable[[str, Dict[str, Any]], Any]] = None
@@ -129,6 +183,17 @@ class MockHost:
             "completed_at": _iso(created + timedelta(minutes=1)) if status in ("success", "failed") else None,
             "rel_path": rel_path, "drive_name": None, "batch": batch,
         }
+
+    @staticmethod
+    def _plugin(plugin_id, name, version, enabled) -> Dict[str, Any]:
+        return {"plugin_id": plugin_id, "name": name, "version": version, "author": "DevRT",
+                "description": f"{name}（DevRT 示例数据）", "source": "community", "is_enabled": enabled}
+
+    @staticmethod
+    def _route(method, path, summary, reply, path_params=(), query_params=(), body_schema=None) -> Dict[str, Any]:
+        return {"method": method, "path": path, "summary": summary, "description": summary,
+                "path_params": list(path_params), "query_params": list(query_params), "body_schema": body_schema,
+                "reply": reply}
 
     def _sync_rule(self, id_, name, enabled, direction) -> Dict[str, Any]:
         src = self.drives[-1] if self.drives else {"id": 0, "name": "?"}
@@ -360,9 +425,18 @@ class MockHost:
         task_id = next(self._transfer_seq)
         self.activity.append(self._item(f"transfer-{task_id}", "transfer", info.name, source_path, target_path,
                                         "pending", _now(), origin_type="plugin"))
-        self._publish_later("after_transfer", {"task_id": task_id, "filename": info.name, "source_path": source_path,
-                                               "target_path": target_path, "origin_type": "plugin",
-                                               "origin_label": label})
+        self._publish_later("after_transfer", {"task_id": task_id, "filename": info.name,
+                                               "source_drive_id": int(source_drive_id),
+                                               "target_drive_id": int(target_drive_id),
+                                               "source_path": source_path,
+                                               "target_path": target_path.rstrip("/") or "/",
+                                               "file_size": info.size,
+                                               "origin_type": "plugin",
+                                               "origin_label": label,
+                                               "result_file_id": f"sim-{task_id}",
+                                               "result_parent_id": "0",
+                                               "result_content_hash": info.content_hash,
+                                               "result_download_id": info.download_id})
         return {"id": f"transfer-{task_id}", "task_id": task_id, "status": "pending", "filename": info.name,
                 "file_size": info.size, "source_path": source_path, "target_path": target_path.rstrip("/") or "/",
                 "origin_label": label}
@@ -431,3 +505,69 @@ class MockHost:
         else:
             job["last_run_at"] = _iso(_now())
         return {"id": job_id, "kind": job["kind"], "action": action, "ok": True, "requested_at": _iso(_now())}
+
+    # ── plugin.read / plugin.call / plugin.manage ──
+
+    def _find_plugin(self, plugin_id: str) -> Dict[str, Any]:
+        plugin = next((p for p in self.plugins if p["plugin_id"] == plugin_id), None)
+        if plugin is None:
+            raise LookupError(f"插件 {plugin_id} 不存在")
+        return plugin
+
+    def _routes_of(self, plugin_id: str) -> List[Dict[str, Any]]:
+        if not self._find_plugin(plugin_id)["is_enabled"]:
+            raise ValueError(f"插件 {plugin_id} 没有启用，或没有加载成功")
+        return self.plugin_routes.get(plugin_id, [])
+
+    def plugins_view(self, self_id: str, self_name: str) -> List[Dict[str, Any]]:
+        me = {**self._plugin(self_id, self_name or self_id, "devrt", True), "is_loaded": True, "is_self": True,
+              "route_count": 0}
+        return [me] + [{**p, "is_loaded": p["is_enabled"], "is_self": False,
+                        "route_count": len(self.plugin_routes.get(p["plugin_id"], [])) if p["is_enabled"] else 0}
+                       for p in self.plugins]
+
+    def plugin_routes_view(self, plugin_id: str, path: Optional[str]) -> List[Dict[str, Any]]:
+        routes = self._routes_of(plugin_id)
+        if path is None:
+            return [{key: r[key] for key in ("method", "path", "summary")} for r in routes]
+        found = [{key: copy.deepcopy(value) for key, value in r.items() if key != "reply"}
+                 for r in routes if r["path"] == path]
+        if not found:
+            raise LookupError(f"插件没有接口 {path}（path 要用清单里的路由模板）")
+        return found
+
+    def call_plugin_api(self, plugin_id: str, method: str, path: Any, query: Any, body: Any,
+                        timeout: Any) -> Dict[str, Any]:
+        if method not in ("GET", "POST", "PUT", "PATCH", "DELETE"):
+            raise ValueError("method 只能是 GET / POST / PUT / PATCH / DELETE")
+        decoded, query, body = check_call_arguments(path, query, body, timeout)
+
+        def pattern(template: str) -> str:  # {id} 不含 /，{file:path} 可以含
+            return re.sub(r"\{[^}]*?(:path)?\}", lambda m: ".*" if m[1] else "[^/]+", template)
+
+        matched = [r for r in self._routes_of(plugin_id) if re.fullmatch(pattern(r["path"]), decoded)]
+        if not matched:
+            raise LookupError("没有这个接口，请先查看该插件的接口清单")
+        route = next((r for r in matched if r["method"] == method), None)
+        if route is None:
+            raise ValueError(f"该接口不支持 {method} 方法")
+        reply = route["reply"]
+        if callable(reply):
+            reply = reply(query, body)
+        if isinstance(reply, Exception):
+            raise reply
+        if len(reply) == 3:
+            status, data, extra = reply
+        else:
+            status, data, extra = reply[0], reply[1], None
+        response = {"plugin_id": plugin_id, "method": method, "path": path, "status_code": status,
+                    "ok": 200 <= status < 300, "data": copy.deepcopy(data)}
+        if extra:
+            response.update(extra)
+        return response
+
+    def set_plugin_enabled(self, plugin_id: str, enabled: bool) -> Dict[str, Any]:
+        plugin = self._find_plugin(plugin_id)
+        changed = plugin["is_enabled"] != enabled
+        plugin["is_enabled"] = enabled
+        return {"plugin_id": plugin_id, "is_enabled": enabled, "is_loaded": enabled, "changed": changed}

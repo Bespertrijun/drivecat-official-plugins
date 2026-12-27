@@ -6,7 +6,7 @@
   /admin/*  DriveCat 登录（插件页面用）：密钥管理、事件开关、最近事件、调用记录
   /v1/*     public，自管 Bearer 密钥：/mcp、/tools、/tools/{name}、/events、/ping
 
-对外协议见 PROTOCOL.md；工具见 mcpbridge_tools.py。依赖宿主阶段 1 的能力（context.capabilities），
+对外协议见 PROTOCOL.md；工具见 mcpbridge_tools.py。按 context.capabilities 探测宿主能力，
 缺失的能力对应的工具自动隐藏，页面上提示升级。
 """
 
@@ -27,18 +27,19 @@ from mcpbridge_common import clip, dumps, redact  # noqa: E402
 from mcpbridge_events import EVENT_DEFAULTS, AiActions, EventHub, EventStore  # noqa: E402
 from mcpbridge_keys import AuthThrottle, KeyStore  # noqa: E402
 from mcpbridge_routes import build_admin_router, build_public_router  # noqa: E402
-from mcpbridge_tools import ConfirmBook, ToolRegistry  # noqa: E402
+from mcpbridge_tools import ConfirmBook, ToolRegistry, audit_arguments  # noqa: E402
 
 CONFIG_FILE = "config.json"
 EVENTS_DB = "events.db"
 
-# 插件完整可用需要的宿主能力（阶段 1）
+# 插件完整可用需要的宿主能力
 WANTED_CAPABILITIES = (
     "public_router", "events", "context_revocation",
     "drive.list_files_page", "drive.search_files", "drive.get_ancestors", "drive.move",
     "drives.health", "drives.daily_quota", "balance_rules.list", "logs.query",
     "tasks.progress", "tasks.activity", "tasks.cancel", "tasks.retry",
     "transfer.create", "sync.rules", "watcher.rules", "scheduler.jobs",
+    "plugins.read", "plugins.call", "plugins.manage", "events.plugin_emit",
 )
 
 
@@ -63,6 +64,7 @@ class McpBridgePlugin(PluginInterface):
         self.public_error: Optional[str] = None
         self.events_available = False
         self.events_error: Optional[str] = None
+        self._closing_tasks: set = set()
         self._fs = None
         manifest_path = Path(__file__).parent / "manifest.json"
         with open(manifest_path, "r", encoding="utf-8") as f:
@@ -87,12 +89,17 @@ class McpBridgePlugin(PluginInterface):
         caps = getattr(self.context, "capabilities", None) or frozenset()
         return [c for c in WANTED_CAPABILITIES if c not in caps]
 
+    def unsupported_events(self) -> List[str]:
+        """当前宿主没有的事件：不订阅，页面上显示为不支持。"""
+        return ["plugin_event"] if "events.plugin_emit" in self.missing_capabilities() else []
+
     def log_info(self, message: str) -> None:
         self.logger.info(f"[MCP桥接] {message}")
 
     def audit(self, key: Dict[str, Any], tool: str, arguments: Any, *, ok: bool, error: Optional[str] = None,
               note: Optional[str] = None, ms: int = 0) -> None:
         """每次工具调用记一条：插件日志（宿主日志页可查）+ 内存里最近 300 条（插件页面展示）。"""
+        arguments = audit_arguments(tool, arguments)
         args_text = clip(dumps(redact(arguments if arguments is not None else {})), 300)
         entry = {
             "ts": _now_iso(), "key_name": key.get("name"), "key_prefix": key.get("prefix"), "tool": tool,
@@ -102,6 +109,8 @@ class McpBridgePlugin(PluginInterface):
         outcome = "成功" if ok else f"失败：{entry['error']}"
         if note == "needs_confirmation":
             outcome = "已生成确认单（未执行）"
+        elif note:
+            outcome += f"（{note}）"
         line = f"[MCP桥接] 密钥「{entry['key_name']}」({entry['key_prefix']}…) 调用 {tool} {args_text} → {outcome}"
         try:
             (self.logger.info if ok else self.logger.warning)(line)
@@ -139,44 +148,68 @@ class McpBridgePlugin(PluginInterface):
 
     # ── 生命周期 ──
 
+    def _detach_events(self) -> Optional[EventStore]:
+        """立即摘除事件组件并唤醒等待者（纯内存、不阻塞事件循环），返回需在工作线程关闭的 EventStore。"""
+        hub, store = self.hub, self.store
+        self.store, self.hub = None, None
+        self.events_available = False
+        if hub is not None:
+            hub.close_now()
+        if store is not None:
+            store.request_close()
+        return store
+
+    async def _close_store_bg(self, store: Optional[EventStore]) -> None:
+        """在工作线程关闭 SQLite，避免等待 EventStore 锁时阻塞主事件循环；被取消时保留后台关闭并继续传播取消。"""
+        if store is None:
+            return
+        task = asyncio.create_task(asyncio.to_thread(store.close))
+        self._closing_tasks.add(task)
+        task.add_done_callback(self._closing_tasks.discard)
+        await asyncio.shield(task)
+
     async def on_load(self, context: PluginContext) -> None:
         self.context = context
         self.logger = context.logger or self.logger
         self.plugin_id = context.plugin_id
+        # 复用实例重复启用时重置上次加载的能力状态，避免本次初始化失败后残留过期标记
+        self.public_enabled = False
+        self.public_error = None
+        self.events_available = False
+        self.events_error = None
+        self.store = None
+        self.hub = None
         caps = getattr(context, "capabilities", None) or frozenset()
         self._fs = context.get_fs()
         self.keys = KeyStore(self._fs, self.logger)
         self._load_settings()
 
-        # 事件：宿主主进程事件总线 → SQLite 环形表
-        if "events" in caps and getattr(context, "events", None) is not None:
-            try:
-                self.store = EventStore(Path(self._fs.root) / EVENTS_DB)
-                await asyncio.to_thread(self.store.open)
-                self.hub = EventHub(self.store, self.ai, self.logger)
-                problems = self.hub.attach(context.events, self.settings["events"])
-                self.events_available = True
-                if problems:
-                    self.events_error = "；".join(problems)
-                    self.logger.warning(f"[MCP桥接] 部分事件订阅失败：{self.events_error}")
-            except Exception as exc:
-                self.events_error = str(exc)
-                self.logger.warning(f"[MCP桥接] 事件功能不可用：{exc}")
-                if self.store is not None:
-                    self.store.close()
-                self.store, self.hub = None, None
-        else:
-            self.events_error = "当前 DriveCat 版本不支持事件总线，请升级 DriveCat"
-
         try:
+            # 事件：宿主主进程事件总线 → SQLite 环形表
+            if "events" in caps and getattr(context, "events", None) is not None:
+                try:
+                    self.store = EventStore(Path(self._fs.root) / EVENTS_DB)
+                    await asyncio.to_thread(self.store.open)
+                    self.hub = EventHub(self.store, self.ai, self.logger)
+                    await asyncio.to_thread(self.hub.restore_wakes)
+                    problems = self.hub.attach(context.events, self.settings["events"], self.unsupported_events())
+                    self.events_available = True
+                    if problems:
+                        self.events_error = "；".join(problems)
+                        self.logger.warning(f"[MCP桥接] 部分事件订阅失败：{self.events_error}")
+                except Exception as exc:
+                    self.events_error = str(exc)
+                    self.logger.warning(f"[MCP桥接] 事件功能不可用：{exc}")
+                    await self._close_store_bg(self._detach_events())
+            else:
+                self.events_error = "当前 DriveCat 版本不支持事件总线，请升级 DriveCat"
+
             self._register_routes(context, caps)
         except BaseException:
-            # on_load 失败 / 被取消时宿主不会调 on_unload（它只撤订阅、路由、定时任务）：已打开的事件库自己关
-            if self.hub is not None:
-                self.hub.close_now()
-            if self.store is not None:
-                self.store.close()
-            self.store, self.hub = None, None
+            # on_load 失败 / 被取消时宿主不会调 on_unload（它只撤订阅、路由、定时任务）：已打开的事件库在工作线程关
+            store = self._detach_events()
+            self.public_enabled = False
+            await self._close_store_bg(store)
             raise
         missing = self.missing_capabilities()
         if missing:
@@ -208,6 +241,9 @@ class McpBridgePlugin(PluginInterface):
         if self.store is not None:
             await asyncio.sleep(0)  # 让刚被唤醒的请求先读完
             await asyncio.to_thread(self.store.close)
+        self.store, self.hub = None, None
+        self.events_available = False
+        self.public_enabled = False
         self.logger.info("[MCP桥接] 已卸载")
         self.context = None
 

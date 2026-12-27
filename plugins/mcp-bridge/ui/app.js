@@ -18,9 +18,20 @@
     organize: { label: '整理文件', desc: '建目录、批量改名、批量移动（先预览再执行）' },
     control: { label: '任务控制', desc: '触发同步、发起转存、重试 / 取消任务、启停监控规则、定时任务' },
     delete: { label: '删除文件', desc: '高风险：删除网盘文件，每次都要二次确认' },
+    plugin_read: { label: '查看插件', desc: '已安装的插件、接口清单、插件上报的事件，以及读取其他插件的数据（GET 接口）' },
+    plugin_control: { label: '控制插件', desc: '高风险：直接调用其他插件的写接口、启用 / 停用插件，没有二次确认' },
   }
-  var TIER_ORDER = ['read', 'organize', 'control', 'delete']
-  var TIER_GROUP_LABEL = { read: '只读', organize: '整理', control: '控制', delete: '删除', confirm: '确认' }
+  var TIER_ORDER = ['read', 'organize', 'control', 'delete', 'plugin_read', 'plugin_control']
+  // 高风险权限：打开时确认一次
+  var TIER_CONFIRM = {
+    delete: '开启「删除文件」后，持有这把密钥的 Agent 可以发起删除（每次仍需二次确认）。确定开启？',
+    plugin_control: '开启「控制插件」后，持有这把密钥的 Agent 可以直接调用其他插件的写接口（修改设置、触发任务、删除数据）' +
+      '和启用 / 停用插件，操作立即执行，没有二次确认；Agent 处在不询问权限的模式时，没人看着也会执行。确定开启？',
+  }
+  var TIER_GROUP_LABEL = {
+    read: '只读', organize: '整理', control: '控制', delete: '删除',
+    plugin_read: '查看插件', plugin_control: '控制插件', confirm: '确认',
+  }
 
   var state = null
   var newSecret = ''
@@ -118,15 +129,30 @@
     var input = el('input', { type: 'checkbox', 'data-tier': name })
     input.checked = !!checked
     input.addEventListener('change', function () { onChange(name, input.checked, input) })
-    return el('label', { className: 'switch-label' + (name === 'delete' ? ' danger' : ''), title: info.desc },
+    return el('label', { className: 'switch-label' + (TIER_CONFIRM[name] ? ' danger' : ''), title: info.desc },
       [input, el('span', { text: info.label })])
   }
 
+  // 「控制插件」离不开「查看插件」：开前者时一起打开后者，关后者时一起关掉前者
+  function linkedTiers(name, value) {
+    var tiers = {}
+    tiers[name] = value
+    if (name === 'plugin_control' && value) tiers.plugin_read = true
+    if (name === 'plugin_read' && !value) tiers.plugin_control = false
+    return tiers
+  }
+
+  function keyControls() { return Array.prototype.slice.call($('key-list').querySelectorAll('input, button')) }
+
   function updateKey(key, patch, input) {
     request('PUT', '/admin/keys/' + encodeURIComponent(key.id), patch).then(function (res) {
-      Object.assign(key, res.key)
-      DriveCat.toast('已保存「' + key.name + '」', 'success')
+      // 按 id 更新当前的列表：「保存开关」会换掉整个 state，手里的 key 可能已经不在里面
+      state.keys = state.keys.map(function (k) { return k.id === res.key.id ? res.key : k })
+      DriveCat.toast('已保存「' + res.key.name + '」', 'success')
+      // 列表整个重画，焦点放回原来的控件，否则用键盘操作时下一次按键会落到别的按钮上
+      var focused = keyControls().indexOf(document.activeElement)
       renderKeys()
+      if (focused >= 0) keyControls()[focused].focus({ preventScroll: true })
     }).catch(function (err) {
       if (input) input.checked = !input.checked
       DriveCat.toast(err.message, 'error')
@@ -144,13 +170,11 @@
     state.keys.forEach(function (key) {
       var toggles = TIER_ORDER.map(function (t) {
         return tierToggle(t, key.tiers[t], function (name, value, input) {
-          if (name === 'delete' && value && !window.confirm('开启「删除文件」后，持有这把密钥的 Agent 可以发起删除（每次仍需二次确认）。确定开启？')) {
+          if (value && TIER_CONFIRM[name] && !window.confirm(TIER_CONFIRM[name])) {
             input.checked = false
             return
           }
-          var tiers = {}
-          tiers[name] = value
-          updateKey(key, { tiers: tiers }, input)
+          updateKey(key, { tiers: linkedTiers(name, value) }, input)
         })
       })
       var ev = el('input', { type: 'checkbox' })
@@ -190,8 +214,16 @@
   function renderNewKeyTiers() {
     var box = $('new-key-tiers')
     Array.prototype.slice.call(box.querySelectorAll('.tier-line')).forEach(function (n) { box.removeChild(n) })
+    function onChange(name, value, input) {
+      if (name === 'plugin_control' && value && !window.confirm(TIER_CONFIRM[name])) {
+        input.checked = false
+        return
+      }
+      var tiers = linkedTiers(name, value)
+      Object.keys(tiers).forEach(function (t) { box.querySelector('input[data-tier=' + t + ']').checked = tiers[t] })
+    }
     TIER_ORDER.forEach(function (t) {
-      var label = tierToggle(t, t === 'read', function () {})
+      var label = tierToggle(t, t === 'read', onChange)
       box.appendChild(el('div', { className: 'tier-line' }, [label, el('div', { className: 'tier-desc', text: TIER_INFO[t].desc })]))
     })
   }
@@ -235,13 +267,15 @@
     var subscribed = state.subscribed || []
     state.event_options.forEach(function (opt) {
       var input = el('input', { type: 'checkbox', 'data-event': opt.name })
+      var unsupported = opt.supported === false
       input.checked = !!current[opt.name]
-      input.disabled = !state.events_available
+      input.disabled = !state.events_available || unsupported
       var active = subscribed.indexOf(opt.name) >= 0
       box.appendChild(el('label', { className: 'switch-label' }, [
         input,
         el('span', null, [el('code', { text: opt.name }), '　' + opt.label]),
         active ? el('span', { className: 'badge wake', text: '记录中' }) : null,
+        unsupported ? el('span', { className: 'badge', text: '当前 DriveCat 不支持' }) : null,
       ]))
     })
     $('btn-save-events').disabled = !state.events_available
@@ -257,6 +291,7 @@
     status.textContent = '保存中…'
     request('PUT', '/admin/settings', { events: events }).then(function (res) {
       state = res
+      renderKeys()  // 密钥也是最新的：别的页面可能刚删过
       renderEventToggles()
       if (res.problems && res.problems.length) {
         status.className = 'status error'
@@ -301,7 +336,7 @@
 
   function loadAudit() {
     var box = $('audit-list')
-    request('GET', '/admin/audit?limit=100').then(function (res) {
+    request('GET', '/admin/audit?limit=300').then(function (res) {
       clear(box)
       if (!res.entries.length) box.appendChild(el('p', { className: 'empty', text: '暂无调用' }))
       res.entries.forEach(function (a) {
@@ -313,6 +348,7 @@
             el('span', { text: a.key_name + '（' + a.key_prefix + '…）' }),
             el('code', { text: a.tool }),
             result,
+            a.note && a.note !== 'needs_confirmation' ? el('span', { text: a.note }) : null,
             el('span', { text: a.ms + ' ms' }),
           ]),
           el('div', { className: 'log-body' }, [
@@ -342,7 +378,7 @@
       ].concat(groups[tier].map(function (t) {
         return el('div', { className: 'tool-row' + (t.supported ? '' : ' unsupported'), title: t.description }, [
           el('code', { text: t.name }), '　' + t.title,
-          t.destructive ? el('span', { className: 'badge danger', text: '需人工批准' }) : null,
+          t.destructive ? el('span', { className: 'badge danger', text: tier === 'confirm' ? '需人工批准' : '高风险，立即执行' }) : null,
           t.supported ? null : el('span', { className: 'badge', text: '当前 DriveCat 不支持' }),
         ])
       }))))

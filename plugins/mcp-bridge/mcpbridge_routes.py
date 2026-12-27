@@ -14,7 +14,7 @@ from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel, Field
 
 from mcpbridge_common import HTTP_STATUS, ToolError
-from mcpbridge_events import EVENT_DEFAULTS, EVENT_LABELS
+from mcpbridge_events import EVENT_DEFAULTS, EVENT_LABELS, events_for_key
 from mcpbridge_keys import TIERS
 from mcpbridge_mcp import McpHandler, tool_list_for
 from mcpbridge_tools import ArgsError
@@ -56,6 +56,8 @@ class TiersBody(BaseModel):
     organize: Optional[bool] = None
     control: Optional[bool] = None
     delete: Optional[bool] = None
+    plugin_read: Optional[bool] = None
+    plugin_control: Optional[bool] = None
 
 
 class CreateKeyBody(BaseModel):
@@ -202,7 +204,9 @@ def build_public_router(bridge: Any) -> APIRouter:
             return _err(429, "too_many_waiters", f"同一把密钥最多同时挂起 {MAX_WAITERS_PER_KEY} 个事件请求")
         bridge.waiters[key["id"]] = waiting + 1
         try:
-            return await bridge.hub.poll(after, wait, limit)
+            page = await bridge.hub.poll(after, wait, limit)
+            page["events"] = events_for_key(key, page["events"])
+            return page
         finally:
             left = bridge.waiters.get(key["id"], 1) - 1
             if left > 0:
@@ -220,6 +224,7 @@ def build_admin_router(bridge: Any) -> APIRouter:
     router = APIRouter(dependencies=auth_dependencies())
 
     def state() -> Dict[str, Any]:
+        unsupported = bridge.unsupported_events()
         return {
             "plugin_id": bridge.plugin_id,
             "plugin_version": bridge.version,
@@ -233,7 +238,8 @@ def build_admin_router(bridge: Any) -> APIRouter:
             "keys": bridge.keys.list(),
             "tiers": list(TIERS),
             "settings": bridge.settings,
-            "event_options": [{"name": n, "label": EVENT_LABELS[n], "default": d} for n, d in EVENT_DEFAULTS.items()],
+            "event_options": [{"name": n, "label": EVENT_LABELS[n], "default": d, "supported": n not in unsupported}
+                              for n, d in EVENT_DEFAULTS.items()],
             "subscribed": bridge.hub.subscribed if bridge.hub else [],
             "tools": bridge.registry.catalog(),
         }
@@ -285,10 +291,12 @@ def build_admin_router(bridge: Any) -> APIRouter:
             return {"events": []}
         import asyncio
 
-        return {"events": await asyncio.to_thread(bridge.store.latest, limit, False)}
+        return {"events": await asyncio.to_thread(bridge.store.latest, limit)}
 
     @router.get("/audit")
     async def audit(limit: int = Query(100, ge=1, le=500)):
         return {"entries": list(bridge.audit_log)[-limit:][::-1]}
 
+    for route in router.routes:  # 密钥管理只给用户自己在页面上用，不让其他插件调用
+        route.openapi_extra = {"plugin_api": False}
     return router

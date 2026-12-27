@@ -2,16 +2,18 @@
 
 覆盖：密钥鉴权与退避、Origin 校验、MCP 协议（初始化 / 工具列表过滤 / 调用 / 批量 / 202 / 405 / 版本头）、
 REST、二次确认（过期 / 绑定密钥 / description / 权限复查 / 停用作废）、改名移动预览与执行、事件长轮询、
-旧宿主降级、context 吊销。
+其他插件（查看 / 调用 / 启停、上报的事件）、旧宿主降级、context 吊销。
 """
 import asyncio
 import importlib.util
 import logging
 import sys
 import tempfile
+import threading
 import types
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import httpx
 
@@ -30,6 +32,7 @@ sys.modules[_spec.name] = plugin_mod
 _spec.loader.exec_module(plugin_mod)
 
 import mcpbridge_keys  # noqa: E402  （main.py 已把插件目录加进 sys.path）
+import mcpbridge_routes  # noqa: E402
 import mcpbridge_tools  # noqa: E402
 
 PID = "f0b216002557b0a1"
@@ -43,6 +46,9 @@ DRIVES = [
     {"id": 4, "name": "我的 115", "drive_type": "115", "is_active": True},
 ]
 ALL = {"read": True, "organize": True, "control": True, "delete": True}
+PLUGIN_CONTROL = {"plugin_read": True, "plugin_control": True}
+# DevRT 的示例插件：下载器已启用，通知已停用
+SAMPLE, SAMPLE_OFF = "a1b2c3d4e5f60718", "0f1e2d3c4b5a6978"
 
 
 class OldHostContext(stubs.PluginContext):
@@ -54,6 +60,26 @@ class OldHostContext(stubs.PluginContext):
 
     def register_router(self, router, prefix="", tags=None):
         return super().register_router(router, prefix, tags)
+
+
+class ApiV2HostContext(stubs.PluginContext):
+    """上一版宿主（api_version 2）：有事件总线，没有跨插件能力，也不认识 plugin_event。"""
+
+    capabilities = stubs.HOST_CAPABILITIES - {"plugins.read", "plugins.call", "plugins.manage", "events.plugin_emit"}
+    api_version = 2
+
+    @property
+    def events(self):
+        api = super().events
+        original = type(api).subscribe
+
+        def subscribe(name, handler):
+            if name == "plugin_event":
+                raise ValueError("未知事件: plugin_event")
+            return original(api, name, handler)
+
+        api.subscribe = subscribe
+        return api
 
 
 class FailingRouterContext(stubs.PluginContext):
@@ -132,7 +158,7 @@ class AuthTests(BridgeCase):
         r = await self.client.get(f"{V1}/ping", headers=h)
         self.assertEqual(r.status_code, 200)  # 有效密钥不受退避影响
         body = r.json()
-        self.assertEqual((body["ok"], body["api_version"], body["host_api_version"]), (True, 1, 2))
+        self.assertEqual((body["ok"], body["api_version"], body["host_api_version"]), (True, 1, 3))
         self.assertEqual(body["missing_capabilities"], [])
         self.assertEqual(body["key"]["id"], key["id"])
         self.assertNotIn("digest", body["key"])
@@ -157,11 +183,14 @@ class AuthTests(BridgeCase):
         self.assertEqual(state["bridge_path"], f"/api/plugins/{PID}/v1")
         self.assertTrue(state["public_routes"])
         self.assertTrue(state["events_available"])
-        self.assertEqual(state["subscribed"], ["after_folder_transfer", "after_sync", "on_error", "on_startup"])
-        self.assertEqual(len(state["tools"]), 17)
-        self.assertEqual([t["name"] for t in state["tools"] if t["destructive"]], ["confirm_action"])
+        self.assertEqual(state["subscribed"],
+                         ["after_folder_transfer", "after_sync", "on_error", "on_startup", "plugin_event"])
+        self.assertEqual(len(state["tools"]), 22)
+        self.assertEqual([t["name"] for t in state["tools"] if t["destructive"]],
+                         ["call_plugin_api", "set_plugin_enabled", "confirm_action"])
         key, _ = await self.new_key(name="x" * 40)
-        self.assertEqual(key["tiers"], {"read": True, "organize": False, "control": False, "delete": False})
+        self.assertEqual(key["tiers"], {"read": True, "organize": False, "control": False, "delete": False,
+                                        "plugin_read": False, "plugin_control": False})
         r = await self.client.post(f"{ADMIN}/keys", json={"name": "x" * 41})
         self.assertEqual(r.status_code, 422)
         r = await self.client.put(f"{ADMIN}/keys/nope", json={"enabled": False})
@@ -240,6 +269,9 @@ class McpProtocolTests(BridgeCase):
         tools = (await self.rpc(full, "tools/list")).json()["result"]["tools"]
         self.assertEqual(len(tools), 17)
         self.assertEqual([t["name"] for t in tools if t["annotations"]["destructiveHint"]], ["confirm_action"])
+        _, everything = await self.new_key({**ALL, **PLUGIN_CONTROL})
+        tools = (await self.rpc(everything, "tools/list")).json()["result"]["tools"]
+        self.assertEqual(len(tools), 22)
         rest = (await self.client.get(f"{V1}/tools", headers=org)).json()["tools"]
         self.assertEqual({t["tier"] for t in rest}, {"organize", "confirm"})
 
@@ -627,6 +659,394 @@ class EventApiTests(BridgeCase):
         self.assertNotIn("hunter2", entries[0]["args"])
 
 
+class PluginToolTests(BridgeCase):
+    def add_route(self, method, path, reply):
+        self.ctx.host.plugin_routes[SAMPLE].append(self.ctx.host._route(method, path, path, reply))
+
+    async def call(self, h, method, path, status=200, **args):
+        return await self.tool(h, "call_plugin_api", {"plugin_id": SAMPLE, "method": method, "path": path, **args},
+                               status=status)
+
+    async def last_audit(self):
+        return (await self.client.get(f"{ADMIN}/audit")).json()["entries"][0]
+
+    async def test_tiers_and_instructions(self):
+        async def tools_and_instructions(h):
+            tools = (await self.rpc(h, "tools/list")).json()["result"]["tools"]
+            text = (await self.rpc(h, "initialize", {})).json()["result"]["instructions"]
+            return tools, text
+
+        # 只有原来四档的密钥看不到、也调不了
+        _, old = await self.new_key(ALL)
+        tools, text = await tools_and_instructions(old)
+        self.assertFalse([t["name"] for t in tools if "plugin" in t["name"]])
+        self.assertNotIn("plugin", text)
+        self.assertIn("查看插件", (await self.tool(old, "list_plugins", status=403))["error"]["message"])
+        self.assertIn("控制插件", (await self.call(old, "POST", "/tasks", status=403))["error"]["message"])
+        # 「查看插件」只有读工具
+        _, reader = await self.new_key({"read": False, "plugin_read": True})
+        tools, text = await tools_and_instructions(reader)
+        self.assertEqual([t["name"] for t in tools], ["list_plugins", "list_plugin_apis", "read_plugin_api"])
+        self.assertTrue(all(t["annotations"]["readOnlyHint"] and not t["annotations"]["destructiveHint"] for t in tools))
+        self.assertIn("list_plugin_apis", text)
+        self.assertNotIn("call_plugin_api", text)
+        # 「控制插件」：写工具标 destructiveHint，不经过 confirm_action
+        _, writer = await self.new_key({"read": False, **PLUGIN_CONTROL})
+        tools, text = await tools_and_instructions(writer)
+        self.assertEqual([(t["name"], t["annotations"]["destructiveHint"]) for t in tools[3:]],
+                         [("call_plugin_api", True), ("set_plugin_enabled", True)])
+        self.assertIn("call_plugin_api", text)
+        for rule in ("truncated", "写回", "<redacted>"):  # 不能把读到的残缺或打码内容写回去
+            self.assertIn(rule, text)
+            self.assertIn(rule, tools[3]["description"])
+        # Codex 等客户端把没有 type 的参数当成字符串传；OpenAI 要求 array 带 items
+        body = tools[3]["inputSchema"]["properties"]["body"]
+        self.assertEqual((body["type"], body["items"]), (["object", "array"], {}))
+        self.assertEqual({t.name: t.caps for t in mcpbridge_tools.TOOLS if t.tier.startswith("plugin_")}, {
+            "list_plugins": ("plugins.read",), "list_plugin_apis": ("plugins.read",), "read_plugin_api": ("plugins.call",),
+            "call_plugin_api": ("plugins.call",), "set_plugin_enabled": ("plugins.manage",)})
+        rest = (await self.client.get(f"{V1}/tools", headers=writer)).json()["tools"]
+        self.assertEqual([t["tier"] for t in rest], ["plugin_read"] * 3 + ["plugin_control"] * 2)
+
+    async def test_discover_plugins_and_apis(self):
+        _, h = await self.new_key({"plugin_read": True})
+        plugins = {p["plugin_id"]: p for p in (await self.tool(h, "list_plugins"))["result"]["plugins"]}
+        self.assertEqual({i: (p["is_enabled"], p["is_self"]) for i, p in plugins.items()},
+                         {PID: (True, True), SAMPLE: (True, False), SAMPLE_OFF: (False, False)})
+        brief = (await self.tool(h, "list_plugin_apis", {"plugin_id": SAMPLE}))["result"]["apis"]
+        self.assertEqual({tuple(sorted(a)) for a in brief}, {("method", "path", "summary")})
+        detail = (await self.tool(h, "list_plugin_apis", {"plugin_id": SAMPLE, "path": "/tasks"}))["result"]["apis"]
+        self.assertEqual([a["method"] for a in detail], ["GET", "POST"])
+        self.assertEqual(detail[1]["body_schema"]["required"], ["url"])
+        await self.tool(h, "list_plugin_apis", {"plugin_id": "nope"}, status=404)
+        await self.tool(h, "list_plugin_apis", {"plugin_id": SAMPLE, "path": "/nope"}, status=404)
+        await self.tool(h, "list_plugin_apis", {"plugin_id": SAMPLE_OFF}, status=409)
+
+    async def test_api_schema_is_not_redacted(self):
+        _, h = await self.new_key({"plugin_read": True})
+        schema = {"type": "object", "properties": {"password": {"type": "string"}}}
+        self.ctx.host.plugin_routes[SAMPLE].append(
+            self.ctx.host._route("PUT", "/config", "保存设置", (200, None), body_schema=schema))
+        detail = (await self.tool(h, "list_plugin_apis", {"plugin_id": SAMPLE, "path": "/config"}))["result"]["apis"]
+        self.assertEqual(detail[0]["body_schema"], schema)
+
+    async def test_read_redacts_and_reports_status(self):
+        _, h = await self.new_key({"plugin_read": True})
+        self.add_route("GET", "/config", (200, {"url": "http://qb:8080", "password": "hunter2", "botToken": "t0ken",
+                                                "need_password": True, "cookies": []}))
+        self.add_route("GET", "/broken", (500, {"detail": "数据库忙"}))
+
+        async def read(path, status=200, **args):
+            return await self.tool(h, "read_plugin_api", {"plugin_id": SAMPLE, "path": path, **args}, status=status)
+
+        self.assertEqual((await read("/config"))["result"], {
+            "plugin_id": SAMPLE, "method": "GET", "path": "/config", "status_code": 200, "ok": True,
+            "data": {"url": "http://qb:8080", "password": "<redacted>", "botToken": "<redacted>",
+                     "need_password": True, "cookies": []}})
+        self.assertEqual((await self.last_audit())["note"], "HTTP 200")
+        # 插件自己返回的错误状态原样给 AI，调用记录里算失败
+        broken = (await read("/broken", query=None))["result"]
+        self.assertEqual((broken["ok"], broken["status_code"], broken["data"]), (False, 500, {"detail": "数据库忙"}))
+        entry = await self.last_audit()
+        self.assertEqual((entry["ok"], entry["error"]), (False, "接口返回 HTTP 500"))
+        # 只能 GET；桥接自己的接口调不了
+        await read("/tasks", status=400, method="POST")
+        await self.tool(h, "read_plugin_api", {"plugin_id": PID, "path": "/admin/state"}, status=403)
+        await read("/nope", status=404)
+        # 流式接口、超时有自己的说法，不提网盘
+        err = (await read("/tasks/1/log", status=501))["error"]["message"]
+        self.assertEqual(err, "该插件接口返回流式或二进制数据，暂不支持跨插件调用")
+        self.add_route("GET", "/slow", TimeoutError("插件接口在 30 秒内没有返回"))
+        self.assertNotIn("网盘", (await read("/slow", status=503))["error"]["message"])
+
+    async def test_long_content_keeps_status_and_is_marked_truncated(self):
+        _, h = await self.new_key({"plugin_read": True})
+        self.add_route("GET", "/list", (200, [{"name": "x" * 60, "id": i} for i in range(2000)]))
+        self.add_route("GET", "/text", (200, "行\n" * 30000))
+        self.add_route("GET", "/wide", (200, {f"k{i}": "y" * 390 for i in range(200)}))
+        threads, trim = [], mcpbridge_tools._plugin_reply
+        patched = mock.patch.object(mcpbridge_tools, "_plugin_reply",
+                                    lambda result: threads.append(threading.get_ident()) or trim(result))
+        patched.start()
+        self.addCleanup(patched.stop)
+        for path in ("/list", "/text", "/wide"):
+            res = (await self.tool(h, "read_plugin_api", {"plugin_id": SAMPLE, "path": path}))["result"]
+            self.assertEqual((res["status_code"], res["ok"], res["truncated"]), (200, True, True), path)
+            self.assertIn("不能用来写回", res["message"])
+            self.assertLessEqual(len(mcpbridge_tools.dumps(res)), mcpbridge_tools.MAX_RESULT_CHARS)
+            self.assertGreater(len(mcpbridge_tools.dumps(res)), 5000, path)
+            if path == "/text":
+                self.assertGreater(len(res["data"]), 9000)
+        self.assertEqual(len(threads), 3)
+        self.assertNotIn(threading.get_ident(), threads)  # 裁剪大内容很慢，不能占着主事件循环
+
+    async def test_write_runs_directly_and_ai_is_recorded_first(self):
+        _, h = await self.new_key(PLUGIN_CONTROL)
+        seen = []
+
+        def save(query, body):
+            seen.append((query, body, self.plugin.ai.match({"plugin_id": SAMPLE})))
+            return 200, {"saved": True, "token": "t0ken"}
+
+        self.add_route("PUT", "/config", save)
+        body = {"url": "http://qb:8080", "password": "hunter2"}
+        res = (await self.call(h, "PUT", "/config", query={"force": True}, body=body))["result"]
+        self.assertEqual((res["ok"], res["data"]), (True, {"saved": True, "token": "<redacted>"}))
+        self.assertEqual(seen, [({"force": True}, body, "AI 调用了该插件的接口 PUT /config")])
+        # 调用记录和日志只有字段名
+        entry = await self.last_audit()
+        self.assertIn('"body_fields":["url","password"]', entry["args"])
+        self.assertIn('"query_fields":["force"]', entry["args"])
+        self.assertNotIn("qb:8080", entry["args"])
+        self.assertEqual(entry["note"], "HTTP 200")
+        self.assertIsNone((await self.call(h, "DELETE", "/tasks/1"))["result"]["data"])  # 204
+        await self.call(h, "GET", "/tasks", status=400)
+        self.add_route("POST", "/run", NotImplementedError("text/event-stream"))
+        err = (await self.call(h, "POST", "/run", status=501))["error"]["message"]
+        self.assertIn("流式或二进制", err)
+        self.assertIn("可能已经生效", err)
+
+    async def test_rejected_calls_never_log_body_values(self):
+        _, reader = await self.new_key({"plugin_read": True})
+        _, h = await self.new_key(PLUGIN_CONTROL)
+        with self.assertLogs("test.mcp-bridge", "INFO") as logs:
+            await self.call(reader, "PUT", "/config", status=403, body={"note": "S3CRET"})
+            await self.call(h, "PUT", "/config?pw=S3CRET", status=409, body={"note": "S3CRET"})
+            await self.call(h, "PUT", "/config", status=400, body={"note": "S3CRET"}, json={"x": "S3CRET"}, extra="S3CRET")
+            await self.tool(h, "call_plugin_apis", {"body": {"note": "S3CRET"}}, status=404)
+            await self.client.post(f"{V1}/tools/call_plugin_api", headers=h, json=["S3CRET"])
+        entries = (await self.client.get(f"{ADMIN}/audit")).json()["entries"]
+        self.assertEqual(len(entries), 5)
+        self.assertNotIn("S3CRET", str(entries) + str(logs.output))
+        self.assertEqual(len(logs.output), 5)
+
+    async def test_placeholder_content_is_refused(self):
+        _, h = await self.new_key(PLUGIN_CONTROL)
+        calls = []
+        self.add_route("PUT", "/config", lambda query, body: calls.append(body) or (200, {}))
+        shortened = mcpbridge_tools.clip("z" * 500, 400)
+        for args in ({"body": {"a": {"b": [{"password": "<redacted>"}]}}},
+                     {"body": {"url": "https://h/x?<redacted>"}},
+                     {"body": ["<jwt-redacted>"]},
+                     {"body": {"text": shortened}},
+                     {"body": {}, "query": {"token": "<redacted>"}}):
+            err = (await self.call(h, "PUT", "/config", status=400, **args))["error"]
+            self.assertIn("占位内容", err["message"])
+            self.assertIn("不要去掉这个字段", err["message"])  # 整体覆盖的接口会因此清空已保存的密码
+        self.assertIn("占位内容", (await self.call(h, "PUT", "/config/<redacted>", status=400))["error"]["message"])
+        self.assertIn("占位内容", (await self.call(h, "DELETE", "/cache/%3Credacted%3E", status=400))["error"]["message"])
+        self.assertIn("body.a.b[0].password", (await self.call(
+            h, "PUT", "/config", status=400, body={"a": {"b": [{"password": "<redacted>"}]}}))["error"]["message"])
+        self.assertEqual(calls, [])
+        self.assertIsNone(self.plugin.ai.match({"plugin_id": SAMPLE}))
+        await self.call(h, "PUT", "/config", body={"a": "正常内容"})
+        self.assertEqual(calls, [{"a": "正常内容"}])
+
+    async def test_masks_made_by_the_plugin_can_be_written_back(self):
+        _, h = await self.new_key(PLUGIN_CONTROL)
+        saved = {"proxy": "http://user:******@10.0.0.2:7890", "webhook": {"url": "https://h/***?key=***"}, "level": "INFO"}
+        self.add_route("GET", "/env", lambda query, body: (200, saved))
+        self.add_route("PUT", "/env", lambda query, body: (200, body))
+        read = (await self.tool(h, "read_plugin_api", {"plugin_id": SAMPLE, "path": "/env"}))["result"]["data"]
+        changed = {**read, "level": "DEBUG"}
+        self.assertEqual((await self.call(h, "PUT", "/env", body=changed))["result"]["data"], {**saved, "level": "DEBUG"})
+
+    async def test_body_written_as_json_text_is_restored(self):
+        _, h = await self.new_key(PLUGIN_CONTROL)
+        self.add_route("POST", "/run", lambda query, body: (200, {"type": type(body).__name__, "got": body}))
+        for body, got in (('{"library_id": "5"}', {"library_id": "5"}), ("[1, 2]", [1, 2]), ({"a": "{}"}, {"a": "{}"}),
+                          ("null", None), (None, None)):
+            self.assertEqual((await self.call(h, "POST", "/run", body=body))["result"]["data"]["got"], got)
+        for body in ("library_id=5", '"text"', "5", 5, True, "[" * 100_000):
+            err = (await self.call(h, "POST", "/run", status=400, body=body))["error"]
+            self.assertEqual(err["code"], "invalid_params")
+            self.assertIn("body: ", err["message"])
+        err = (await self.call(h, "POST", "/run", status=400, body='{"password": "<redacted>"}'))["error"]
+        self.assertIn("body.password 里是打码", err["message"])
+
+    async def test_calls_that_never_ran_are_not_attributed_to_ai(self):
+        _, h = await self.new_key(PLUGIN_CONTROL)
+        self.add_route("POST", "/secret", PermissionError("该接口不允许跨插件调用"))
+        precheck_stream = NotImplementedError("插件接口返回流式数据，不支持跨插件调用")
+        precheck_stream.before_execution = True
+        self.add_route("POST", "/native-sse", precheck_stream)
+        for method, path, status in (("POST", "/typo", 404), ("PATCH", "/tasks", 409), ("POST", "/secret", 403),
+                                     ("POST", "/tasks?token=S3CRET", 409)):
+            await self.call(h, method, path, status=status)
+            self.assertIsNone(self.plugin.ai.match({"plugin_id": SAMPLE}), path)
+        err = (await self.call(h, "POST", "/native-sse", status=501))["error"]["message"]
+        self.assertIn("未执行", err)
+        self.assertNotIn("可能已经生效", err)
+        self.assertIsNone(self.plugin.ai.match({"plugin_id": SAMPLE}))
+        await self.tool(h, "set_plugin_enabled", {"plugin_id": SAMPLE, "enabled": True})  # 本来就是启用的
+        await self.tool(h, "set_plugin_enabled", {"plugin_id": PID, "enabled": False}, status=403)
+        self.add_route("POST", "/strict", (422, {"detail": [{"loc": ["body", "id"], "msg": "Field required"}]},
+                                           {"before_execution": True}))
+        strict_res = (await self.call(h, "POST", "/strict"))["result"]
+        self.assertEqual(strict_res["status_code"], 422)  # 宿主标记未进入接口即被拒
+        self.assertNotIn("before_execution", strict_res)
+        for plugin_id in (SAMPLE, PID):
+            self.assertIsNone(self.plugin.ai.match({"plugin_id": plugin_id}))
+        self.add_route("POST", "/boom", RuntimeError("插件接口中途出错"))  # 执行过但失败的照常算
+        await self.call(h, "POST", "/boom", status=502)
+        self.assertEqual(self.plugin.ai.match({"plugin_id": SAMPLE}), "AI 调用了该插件的接口 POST /boom")
+        self.add_route("POST", "/refused", (422, {"detail": "没有空间"}))  # 插件自己返回的 422
+        await self.call(h, "POST", "/refused")
+        self.assertEqual(self.plugin.ai.match({"plugin_id": SAMPLE}), "AI 调用了该插件的接口 POST /refused")
+        # 业务接口自己返回 list 结构的 detail 422（无 before_execution 标记）仍应保留 AI 关联
+        self.add_route("POST", "/refused-list", (422, {"detail": [{"msg": "业务规则不满足"}]}))
+        await self.call(h, "POST", "/refused-list")
+        self.assertEqual(self.plugin.ai.match({"plugin_id": SAMPLE}), "AI 调用了该插件的接口 POST /refused-list")
+
+    async def test_write_timeout_is_reported_as_unknown(self):
+        _, h = await self.new_key(PLUGIN_CONTROL)
+        unknown = {"plugin_id": SAMPLE, "method": "POST", "path": "/tasks", "status_code": None, "ok": False,
+                   "timed_out": True, "message": "写操作执行超时，结果未知"}
+        got = {}
+
+        async def timed_out(plugin_id, method, path, **kwargs):
+            got.update(kwargs)
+            return dict(unknown)
+
+        self.ctx.call_plugin_api = timed_out
+        self.assertEqual((await self.call(h, "POST", "/tasks", body={"url": "u"}, timeout=5))["result"], unknown)
+        self.assertEqual(got, {"query": {}, "body": {"url": "u"}, "timeout": 5})
+        entry = await self.last_audit()
+        self.assertEqual((entry["ok"], entry["error"]), (False, "执行超时，结果未知"))
+        await self.call(h, "POST", "/tasks", status=400, timeout=61)
+
+    async def test_enable_and_disable_plugins(self):
+        _, h = await self.new_key(PLUGIN_CONTROL)
+
+        async def toggle(plugin_id, enabled, status=200):
+            return await self.tool(h, "set_plugin_enabled", {"plugin_id": plugin_id, "enabled": enabled}, status=status)
+
+        self.assertEqual((await toggle(SAMPLE, False))["result"],
+                         {"plugin_id": SAMPLE, "is_enabled": False, "is_loaded": False, "changed": True})
+        self.assertEqual(self.plugin.ai.match({"plugin_id": SAMPLE}), "AI 停用了该插件")
+        await self.call(h, "POST", "/tasks", status=409, body={"url": "u"})
+        self.assertFalse((await toggle(SAMPLE, False))["result"]["changed"])
+        await toggle(PID, False, status=403)
+        await toggle("nope", True, status=404)
+
+        async def broken(plugin_id, enabled):
+            raise RuntimeError("on_load 出错：连不上 http://admin:hunter2@qb:8080")
+
+        self.ctx.set_plugin_enabled = broken
+        self.assertEqual((await toggle(SAMPLE_OFF, True, status=502))["error"]["message"],
+                         "on_load 出错：连不上 http://<redacted>@qb:8080")
+        # 先登记再执行：插件在启动过程中上报的事件也要认得出是 AI 引起的
+        self.assertEqual(self.plugin.ai.match({"plugin_id": SAMPLE_OFF}), "AI 启用了该插件")
+
+    async def test_admin_routes_are_closed_to_other_plugins(self):
+        routes = mcpbridge_routes.build_admin_router(self.plugin).routes
+        self.assertEqual(len(routes), 7)
+        self.assertTrue(all(r.openapi_extra == {"plugin_api": False} for r in routes))
+
+
+class PluginEventTests(BridgeCase):
+    async def asyncSetUp(self):
+        await super().asyncSetUp()
+        self.sender = stubs.PluginContext(SAMPLE, [], self.app, self.tmp.name, logging.getLogger("t"), self.drive,
+                                          drives=DRIVES, event_bus=self.ctx.event_bus, plugin_name="示例下载器")
+        _, self.reader = await self.new_key({"read": True, **PLUGIN_CONTROL})
+        _, self.old = await self.new_key(ALL, name="old")
+
+    async def poll(self, h, after=0, wait=0):
+        return (await self.client.get(f"{V1}/events", headers=h, params={"after": after, "wait": wait})).json()["events"]
+
+    async def stored(self, count):
+        """等到库里有 count 条事件，返回全部。"""
+        for _ in range(300):
+            if self.plugin.store.bounds()[1] >= count:
+                break
+            await asyncio.sleep(0.01)
+        return await self.poll(self.reader)
+
+    async def test_emitted_event_reaches_the_long_poll(self):
+        waiter = asyncio.create_task(self.poll(self.reader, wait=5))
+        await asyncio.sleep(0.05)
+        self.assertTrue(self.sender.events.emit("task.failed", "下载失败 https://h/x?sig=S3CRET", level="error",
+                                                data={"task": 7, "password": "hunter2", "log": ["v" * 200] * 35}))
+        event, = await asyncio.wait_for(waiter, 3)
+        self.assertEqual((event["name"], event["kind"], event["wake"], event["ai_related"]),
+                         ("plugin_event", f"plugin:{SAMPLE}:task.failed", True, False))
+        self.assertEqual(event["summary"], "[示例下载器] 下载失败 https://h/x?<redacted>")
+        self.assertNotIn("S3CRET", str(event))
+        data = event["data"]
+        self.assertEqual((data["plugin_id"], data["plugin_name"], data["kind"], data["level"]),
+                         (SAMPLE, "示例下载器", "task.failed", "error"))
+        # 太长时只裁插件自己带的内容
+        self.assertTrue(data["data"]["truncated"])
+        self.assertEqual((data["data"]["task"], data["data"]["password"]), (7, "<redacted>"))
+
+        # 没有「查看插件」的密钥：看得到摘要，拿不到附加数据，也不唤醒；recent_events 同样处理
+        event, = await self.poll(self.old)
+        self.assertEqual((event["wake"], event["data"]), (False, {}))
+        self.assertIn("示例下载器", event["summary"])
+        for h, wake in ((self.reader, True), (self.old, False)):
+            got = (await self.tool(h, "recent_events", {"ids": [event["id"]]}))["result"]["events"]
+            self.assertEqual([(e["wake"], bool(e["data"])) for e in got], [(wake, wake)])
+            got = (await self.tool(h, "recent_events", {"wake_only": True}))["result"]["events"]
+            self.assertEqual(len(got), int(wake))
+
+    async def test_events_the_key_cannot_see_do_not_use_up_the_limit(self):
+        self.sender.events.emit("k", "先", wake=True)
+        await self.stored(1)
+        await self.ctx.event_bus.emit("on_error", {"source": "sync", "message": "扫描失败"})
+        await self.stored(2)
+        self.sender.events.emit("k", "后", wake=True)
+        await self.stored(3)
+        for h, latest, oldest in ((self.reader, f"plugin:{SAMPLE}:k", f"plugin:{SAMPLE}:k"), (self.old, "sync", "sync")):
+            for args, kind in (({}, latest), ({"after_id": 0}, oldest)):
+                got = (await self.tool(h, "recent_events", {"wake_only": True, "limit": 1, **args}))["result"]["events"]
+                self.assertEqual([e["kind"] for e in got], [kind])
+
+    async def test_newest_events_are_kept_when_the_result_is_too_long(self):
+        for i in range(12):  # 直接写库：发得太快宿主会限流
+            self.plugin.store.insert({"name": "plugin_event", "kind": "k", "wake": True, "summary": f"第 {i + 1} 批",
+                                      "data": {"files": ["名称" * 20] * 60}})
+        res = (await self.tool(self.reader, "recent_events", {"limit": 11}))["result"]
+        ids = [e["id"] for e in res["events"]]
+        self.assertEqual(ids, list(range(13 - len(ids), 13)))
+        self.assertEqual((res["truncated"], res["omitted_items"]), (True, 11 - len(ids)))
+        self.assertTrue(all(len(e["data"]["files"]) == 60 for e in res["events"]))  # 留下的是完整的
+        self.assertGreater(len(str(res)), mcpbridge_tools.MAX_RESULT_CHARS * 0.7)
+        # 从某条往后看时去掉的是后面的：接着用最后一条的 id 继续，不会漏
+        res = (await self.tool(self.reader, "recent_events", {"after_id": 0}))["result"]
+        self.assertEqual([e["id"] for e in res["events"]], list(range(1, 1 + len(res["events"]))))
+        self.assertTrue(res["truncated"])
+        res = (await self.tool(self.reader, "recent_events", {"limit": 3}))["result"]
+        self.assertEqual(([e["id"] for e in res["events"]], "truncated" in res), ([10, 11, 12], False))
+
+    async def test_wake_budget_survives_a_restart(self):
+        for _ in range(3):
+            self.sender.events.emit("k", "s", wake=True)
+        self.assertEqual([e["wake"] for e in await self.stored(3)], [True] * 3)
+        await self.plugin.on_unload()
+        await self.plugin.on_load(self.ctx)
+        self.sender.events.emit("k", "s", wake=True)
+        self.assertEqual([e["wake"] for e in await self.stored(4)], [True] * 3 + [False])
+
+    async def test_events_after_an_ai_write_are_marked(self):
+        def run(query, body):
+            self.sender.events.emit("task.done", "下载完成", wake=True)
+            return 200, {}
+
+        self.ctx.host.plugin_routes[SAMPLE].append(self.ctx.host._route("POST", "/run/{arg}", "运行", run))
+        await self.tool(self.reader, "call_plugin_api", {"plugin_id": SAMPLE, "method": "POST", "path": "/run/token=t0k"})
+        event, = await self.poll(self.reader, wait=3)
+        self.assertEqual((event["ai_related"], event["ai_note"]),
+                         (True, "AI 调用了该插件的接口 POST /run/token=<redacted>"))
+
+    async def test_toggle_applies(self):
+        state = (await self.client.put(f"{ADMIN}/settings", json={"events": {"plugin_event": False}})).json()
+        self.assertNotIn("plugin_event", state["subscribed"])
+        self.sender.events.emit("x", "不该收到", wake=True)
+        await asyncio.sleep(0.05)
+        self.assertEqual(await self.poll(self.reader), [])
+
+
 class FailedLoadTests(unittest.IsolatedAsyncioTestCase):
     async def test_failed_on_load_closes_the_event_store(self):
         from fastapi import FastAPI
@@ -653,6 +1073,27 @@ class RevocationTests(BridgeCase):
         with self.assertRaises(PermissionError):
             await drive.list_files("0")
         self.assertFalse(self.ctx.event_bus.has_subscribers("on_error"))
+
+
+class ApiV2HostTests(BridgeCase):
+    context_cls = ApiV2HostContext
+
+    async def test_plugin_features_are_hidden_and_the_rest_works(self):
+        state = (await self.client.get(f"{ADMIN}/state")).json()
+        self.assertEqual(state["missing_capabilities"],
+                         ["plugins.read", "plugins.call", "plugins.manage", "events.plugin_emit"])
+        # 旧宿主没有 plugin_event：不订阅、不报错，页面上显示为不支持
+        self.assertIsNone(state["events_error"])
+        self.assertEqual(state["subscribed"], ["after_folder_transfer", "after_sync", "on_error", "on_startup"])
+        self.assertEqual([o["name"] for o in state["event_options"] if not o["supported"]], ["plugin_event"])
+        saved = (await self.client.put(f"{ADMIN}/settings", json={"events": {"plugin_event": True}})).json()
+        self.assertEqual(saved["problems"], [])
+        _, h = await self.new_key({**ALL, **PLUGIN_CONTROL})
+        tools = [t["name"] for t in (await self.rpc(h, "tools/list")).json()["result"]["tools"]]
+        self.assertEqual(len(tools), 17)
+        self.assertNotIn("plugin", (await self.rpc(h, "initialize", {})).json()["result"]["instructions"])
+        err = await self.tool(h, "list_plugins", status=501)
+        self.assertEqual(err["error"]["code"], "host_too_old")
 
 
 class OldHostTests(BridgeCase):

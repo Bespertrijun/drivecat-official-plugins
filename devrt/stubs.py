@@ -6,13 +6,17 @@ Plugin Dev Runtime — 插件 SDK 存根。
 """
 
 import asyncio
+import contextvars
 import copy
 import hashlib
 import inspect
 import itertools
+import json
 import logging
+import re
 import shutil
 import threading
+import time
 from abc import ABC, abstractmethod
 from datetime import date, datetime, timezone
 from pathlib import Path
@@ -41,9 +45,10 @@ KNOWN_PERMISSIONS = frozenset({
     "log.read",
     "task.read", "task.cancel", "task.retry", "transfer.create", "sync.run", "watcher.toggle",
     "scheduler.control",
+    "plugin.read", "plugin.call", "plugin.manage",
 })
 
-HOST_API_VERSION = 2
+HOST_API_VERSION = 3
 
 HOST_CAPABILITIES = frozenset({
     "public_router", "events", "context_revocation",
@@ -51,7 +56,19 @@ HOST_CAPABILITIES = frozenset({
     "drives.health", "drives.daily_quota", "balance_rules.list", "logs.query",
     "tasks.progress", "tasks.activity", "tasks.cancel", "tasks.retry", "transfer.create",
     "sync.rules", "watcher.rules", "scheduler.jobs", "uninstall_purges_data",
+    "plugins.read", "plugins.call", "plugins.manage", "events.plugin_emit",
 })
+
+
+def json_safe(value: Any) -> Any:
+    """把 datetime / date 转成 ISO 字符串，递归处理 dict / list，其余原样返回。"""
+    if isinstance(value, (datetime, date)):
+        return value.isoformat()
+    if isinstance(value, dict):
+        return {str(k): json_safe(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [json_safe(v) for v in value]
+    return value
 
 
 def parse_batch_id(value: Any) -> int:
@@ -544,7 +561,16 @@ EVENT_PERMISSIONS: Dict[str, List[List[str]]] = {
     "on_error": [[]],
     "on_startup": [[]],
     "on_shutdown": [[]],
+    "plugin_event": [["plugin.read"]],
 }
+
+# context.events.emit 的限制，同宿主：最多连发 EMIT_BURST 条，之后每 EMIT_REFILL_SECONDS 秒补 1 条
+EMIT_BURST = 10
+EMIT_REFILL_SECONDS = 10.0
+EMIT_KIND = re.compile(r"[a-zA-Z0-9_.-]{1,64}")
+EMIT_LEVELS = ("info", "warning", "error")
+EMIT_SUMMARY_LIMIT = 300
+EMIT_DATA_LIMIT = 8 * 1024
 
 
 # 与宿主一致：每个插件最多容忍这么多个卡住未返回的同步 handler 线程，再多就跳过并记日志
@@ -580,7 +606,9 @@ class _DevChannel:
             self.dropped += 1
         self.queue.put_nowait(event)
         if self.consumer is None or self.consumer.done():
-            self.consumer = asyncio.get_running_loop().create_task(self._consume())
+            self.consumer = asyncio.get_running_loop().create_task(
+                self._consume(), context=contextvars.Context()
+            )
 
     async def _consume(self) -> None:
         while not self.closed:
@@ -676,6 +704,7 @@ class DevEventBus:
         self._seq = itertools.count(1)
         self._live_threads: Dict[str, int] = {}
         self._threads_lock = threading.Lock()
+        self._emit_buckets: Dict[str, tuple] = {}  # plugin_id → (剩余条数, 上次计算的时间)
 
     def _acquire_thread(self, plugin_id: str) -> bool:
         with self._threads_lock:
@@ -765,10 +794,24 @@ class DevEventBus:
         except Exception as exc:
             _log.warning("[DevRT] 发布 %s 失败: %s", event_name, exc)
 
+    def allow_emit(self, plugin_id: str) -> bool:
+        """插件上报事件的频率上限，超出返回 False。"""
+        now = time.monotonic()
+        with self._threads_lock:
+            tokens, updated = self._emit_buckets.get(plugin_id, (float(EMIT_BURST), now))
+            tokens = min(EMIT_BURST, tokens + (now - updated) / EMIT_REFILL_SECONDS)
+            allowed = tokens >= 1
+            self._emit_buckets[plugin_id] = (tokens - 1 if allowed else tokens, now)
+        if not allowed:
+            _log.warning("[DevRT] 插件 %s 的 events.emit 太频繁，已丢弃 1 条", plugin_id)
+        return allowed
+
     def _deliver(self, event: dict) -> None:
         event["seq"] = next(self._seq)
+        # 同宿主：插件上报的事件不发回给它自己
+        sender = event["data"].get("plugin_id") if event["name"] == "plugin_event" else None
         for channel in list(self._channels.values()):
-            if channel.wants(event["name"]):
+            if channel.plugin_id != sender and channel.wants(event["name"]):
                 channel.offer(event)
 
     async def emit(self, event_name: str, data: Optional[Dict[str, Any]] = None) -> None:
@@ -786,13 +829,18 @@ class DevEventBus:
                 _log.warning("[DevRT] 等待插件处理事件超时")
 
 
+def _one_line(text: str, limit: int) -> str:
+    return "".join(ch for ch in " ".join(text.split()) if ch.isprintable())[:limit].strip()
+
+
 class PluginEvents:
-    """context.events：绑定到单个插件的订阅入口（与宿主同名同签名）。"""
+    """context.events：绑定到单个插件的订阅和上报入口（与宿主同名同签名）。"""
 
     def __init__(self, bus: DevEventBus, plugin_id: str, permissions: List[str],
-                 is_revoked: Callable[[], bool]):
+                 is_revoked: Callable[[], bool], plugin_name: str = ""):
         self._bus = bus
         self._plugin_id = plugin_id
+        self._plugin_name = _one_line(plugin_name, 100) or plugin_id
         self._permissions = list(permissions or [])
         self._is_revoked = is_revoked
 
@@ -806,13 +854,47 @@ class PluginEvents:
             raise PermissionError("Plugin context has been revoked (plugin disabled or uninstalled)")
         return self._bus.subscribe(self._plugin_id, self._permissions, event_name, handler)
 
+    def emit(self, kind: str, summary: str, *, data: Optional[dict] = None, wake: Optional[bool] = None,
+             level: str = "info") -> bool:
+        """上报一条自己的事件，发给订阅了 "plugin_event" 的其他插件。参数和返回值同宿主：超过频率上限返回 False，
+        参数不对抛 ValueError。DevRT 里通常没有别的插件，想看效果可以在测试里给同一个 event_bus 再建一个 context 订阅。"""
+        if self._is_revoked():
+            raise PermissionError("Plugin context has been revoked (plugin disabled or uninstalled)")
+        if not isinstance(kind, str) or not EMIT_KIND.fullmatch(kind):
+            raise ValueError("kind 只能用字母、数字和 _ . -，1 到 64 个字符")
+        summary = _one_line(summary, EMIT_SUMMARY_LIMIT) if isinstance(summary, str) else ""
+        if not summary:
+            raise ValueError("summary 必须是非空字符串")
+        if level not in EMIT_LEVELS:
+            raise ValueError(f"level 只能是 {' / '.join(EMIT_LEVELS)}")
+        if wake is not None and not isinstance(wake, bool):
+            raise ValueError("wake 只能是 True、False 或 None")
+        if data is not None:
+            if not isinstance(data, dict):
+                raise ValueError("data 必须是 dict")
+            try:
+                text = json.dumps(json_safe(data), ensure_ascii=False, allow_nan=False)
+                size = len(text.encode("utf-8"))
+            except (TypeError, ValueError, RecursionError) as exc:
+                raise ValueError(f"data 不能转成 JSON：{exc}") from None
+            if size > EMIT_DATA_LIMIT:
+                raise ValueError(f"data 超过 {EMIT_DATA_LIMIT // 1024} KiB 上限")
+            data = json.loads(text)
+        if not self._bus.allow_emit(self._plugin_id):
+            return False
+        self._bus.publish("plugin_event", {
+            "plugin_id": self._plugin_id, "plugin_name": self._plugin_name, "kind": kind, "summary": summary,
+            "level": level, "wake": level != "info" if wake is None else wake, "data": data,
+        })
+        return True
+
 
 # ── 插件上下文（DevRT 版） ──
 
 
 class PluginContext:
     """
-    DevRT 版 PluginContext（对齐宿主 api_version 2）。
+    DevRT 版 PluginContext（对齐宿主 api_version 3）。
 
     与生产版行为一致的能力：
         - get_fs()          → 真实 FileProxy 沙箱
@@ -820,7 +902,7 @@ class PluginContext:
         - get_drive()       → DriveProxy(MockDrive)，按 manifest 权限暴露方法
         - events            → DevEventBus（事件靠 publish / emit 手动发）
         - revoke()          → 之后能力方法一律 PermissionError、事件全部退订
-        - 监控 / 控制类 async 方法 → devrt/mock_host.py 的内存示例数据
+        - 监控 / 控制 / 跨插件类 async 方法 → devrt/mock_host.py 的内存示例数据
     不可用的能力：
         - register_job()    → 静默忽略
     """
@@ -841,8 +923,10 @@ class PluginContext:
         host: Any = None,
         event_bus: Optional[DevEventBus] = None,
         mock_drives: Optional[Dict[int, Any]] = None,
+        plugin_name: str = "",
     ):
         self.plugin_id = plugin_id
+        self._plugin_name = plugin_name
         self.permissions = permissions
         self.logger = logger
         self.hooks = _SilentHookDispatcher()
@@ -888,7 +972,8 @@ class PluginContext:
     @property
     def events(self) -> PluginEvents:
         if self._events is None:
-            self._events = PluginEvents(self.event_bus, self.plugin_id, self.permissions, lambda: self._revoked)
+            self._events = PluginEvents(self.event_bus, self.plugin_id, self.permissions, lambda: self._revoked,
+                                        plugin_name=self._plugin_name)
         return self._events
 
     # ── 基础能力 ──
@@ -908,6 +993,8 @@ class PluginContext:
         """动态注册 API 路由。
 
         真实宿主默认要求登录（public=True 才免登录）；DevRT 没有鉴权层，不区分 public。
+        有 plugin.call 权限的其他插件可以调用这里的非 public 接口；路由上写
+        openapi_extra={"plugin_api": False} 的除外。
         """
         self._ensure_active()
         safe_prefix = f"/api/plugins/{self.plugin_id}{prefix}"
@@ -1080,6 +1167,51 @@ class PluginContext:
     async def trigger_job(self, job_id: str) -> dict:
         self._require("scheduler.control")
         return self.host.control_job(str(job_id), "trigger")
+
+    # ── plugin.read / plugin.call / plugin.manage ──
+
+    async def list_plugins(self) -> List[dict]:
+        self._require("plugin.read")
+        return self.host.plugins_view(self.plugin_id, self._plugin_name)
+
+    async def list_plugin_routes(self, plugin_id: str, *, path: Optional[str] = None) -> List[dict]:
+        self._require("plugin.read")
+        if str(plugin_id) == self.plugin_id:
+            return []  # DevRT 不展开自己的接口；真实宿主会列出来
+        return self.host.plugin_routes_view(str(plugin_id), path)
+
+    async def call_plugin_api(self, plugin_id: str, method: str, path: str, *, query: Optional[Dict[str, Any]] = None,
+                              body: Any = None, timeout: float = 30.0) -> dict:
+        self._require("plugin.call")
+        if str(plugin_id) == self.plugin_id:
+            raise PermissionError("插件不能调用自己的接口")
+        return self.host.call_plugin_api(str(plugin_id), str(method).upper(), path, query, body, timeout)
+
+    async def set_plugin_enabled(self, plugin_id: str, enabled: bool) -> dict:
+        self._require("plugin.manage")
+        is_self = str(plugin_id) == self.plugin_id
+        if is_self and not enabled:
+            raise PermissionError("插件不能停用自己")
+        run = _hook_run.get()
+        if run is not None and run["active"]:
+            raise RuntimeError("on_load / on_unload 执行期间不能启停插件，请等它结束后再操作")
+        if is_self:
+            return {"plugin_id": self.plugin_id, "is_enabled": True, "is_loaded": True, "changed": False}
+        return self.host.set_plugin_enabled(str(plugin_id), bool(enabled))
+
+
+# 正在执行的 on_load / on_unload；钩子里创建的后台任务会继承它，钩子结束后 active=False，不再受限
+_hook_run: contextvars.ContextVar = contextvars.ContextVar("devrt_hook_run", default=None)
+
+
+async def run_lifecycle_hook(hook: Callable, *args: Any) -> None:
+    """执行 on_load / on_unload。同宿主：期间不能启停插件。"""
+    run = {"active": True}
+    _hook_run.set(run)
+    try:
+        await hook(*args)
+    finally:
+        run["active"] = False
 
 
 # ── 插件接口 ──

@@ -18,8 +18,10 @@ from typing import Any, Deque, Dict, List, Optional, Tuple
 
 KEYS_FILE = "keys.json"
 KEY_PREFIX = "dcb_"
-TIERS = ("read", "organize", "control", "delete")
-DEFAULT_TIERS = {"read": True, "organize": False, "control": False, "delete": False}
+TIERS = ("read", "organize", "control", "delete", "plugin_read", "plugin_control")
+# 旧密钥没有的档按这里的默认值补
+DEFAULT_TIERS = {"read": True, "organize": False, "control": False, "delete": False,
+                 "plugin_read": False, "plugin_control": False}
 MAX_KEYS = 20
 MAX_NAME = 40
 TOUCH_PERSIST_SECONDS = 60

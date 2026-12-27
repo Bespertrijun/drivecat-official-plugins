@@ -1,27 +1,35 @@
 """统一工具注册表：MCP tools/list + tools/call 与 REST /v1/tools 共用。
 
-每个工具：名称、权限档（read / organize / control / delete）、参数模型（pydantic，生成 inputSchema 并校验）、
+每个工具：名称、权限档（见 mcpbridge_keys.TIERS）、参数模型（pydantic，生成 inputSchema 并校验）、
 需要的宿主能力（context.capabilities）、执行函数。
 
-高风险操作（删除文件、启用会删 / 移本地文件的监控规则、触发已停用或镜像同步、触发 / 恢复自定义任务）
-第一次调用只生成确认单（confirm_token，5 分钟、一次性、绑定密钥与参数），真正执行只能通过
-confirm_action —— 它是唯一标了 destructiveHint 的工具，Paseo 侧不会自动放行它。
+高风险操作分两种，真正执行的工具都标了 destructiveHint，Paseo 来问权限时，无人值守的回合一律拒绝：
+- 删除文件、启用会删 / 移本地文件的监控规则、触发已停用或镜像同步、触发 / 恢复自定义任务：第一次调用只生成
+  确认单（confirm_token，5 分钟、一次性、绑定密钥与参数），只能通过 confirm_action 执行；
+- 调用其他插件的写接口（call_plugin_api）、启停插件（set_plugin_enabled）：没有确认单，密钥有「控制插件」权限
+  就立即执行，这一档默认关闭。
 """
 
 import asyncio
+import json
 import secrets
 import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Awaitable, Callable, Dict, List, Literal, Optional, Tuple, Type, Union
+from urllib.parse import unquote
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
-from mcpbridge_common import ToolError, clip, dumps, fit_payload, map_exception, redact, redact_text
+from mcpbridge_common import (
+    ToolError, clip, dumps, find_placeholder, fit_payload, map_exception, redact, redact_text,
+)
+from mcpbridge_events import events_for_key, wake_filter
 
 MAX_RESULT_CHARS = 20000
 CONFIRM_TTL = 300
-TIER_LABELS = {"read": "只读诊断", "organize": "网盘整理", "control": "调度控制", "delete": "物理删除"}
+TIER_LABELS = {"read": "只读诊断", "organize": "网盘整理", "control": "调度控制", "delete": "物理删除",
+               "plugin_read": "查看插件", "plugin_control": "控制插件"}
 
 
 class ArgsError(Exception):
@@ -352,6 +360,57 @@ class JobActionArgs(Args):
     action: Literal["pause", "resume", "trigger"]
 
 
+PluginId = Field(min_length=1, max_length=64, description="插件 ID（list_plugins 里的 plugin_id）")
+
+
+class ListPluginsArgs(Args):
+    pass
+
+
+class ListPluginApisArgs(Args):
+    plugin_id: str = PluginId
+    path: Optional[str] = Field(None, max_length=2000, description="不传：列出全部接口的方法、路径、说明。"
+                                "传清单里的某个 path（原样，保留 {参数}）：返回该接口的参数和请求体结构")
+
+
+class ReadPluginApiArgs(Args):
+    plugin_id: str = PluginId
+    path: str = Field(max_length=2000, description="接口路径，以 / 开头，如 /tasks/12：把清单里的 {参数} 换成实际值"
+                                                   "（值里的 / 写成 %2F）；查询参数放 query，不要写在路径里")
+    query: Dict[str, Any] = Field(default_factory=dict, description="查询参数，如 {\"limit\": 20}")
+    timeout: float = Field(30, ge=1, le=60, description="最多等待多少秒")
+
+    @field_validator("query", mode="before")
+    @classmethod
+    def _null_query(cls, value: Any) -> Any:
+        return {} if value is None else value
+
+
+class CallPluginApiArgs(ReadPluginApiArgs):
+    method: Literal["POST", "PUT", "PATCH", "DELETE"]
+    # 写明类型：Codex 等客户端把没有 type 的参数当成字符串传；OpenAI 要求 array 必须带 items
+    body: Any = Field(None, description="JSON 请求体，结构以 list_plugin_apis 返回的 body_schema 为准",
+                      json_schema_extra={"type": ["object", "array"], "items": {}})
+
+    @field_validator("body", mode="before")
+    @classmethod
+    def _json_body(cls, value: Any) -> Any:
+        """仍有客户端把对象写成 JSON 文本：还原成对象。原样传过去，有的插件会当作没带参数，照默认值执行。"""
+        if isinstance(value, str):
+            try:
+                value = json.loads(value)
+            except (ValueError, RecursionError):
+                raise ValueError("不是有效的 JSON")
+        if value is not None and not isinstance(value, (dict, list)):
+            raise ValueError("要传 JSON 对象或数组")
+        return value
+
+
+class SetPluginEnabledArgs(Args):
+    plugin_id: str = PluginId
+    enabled: bool
+
+
 class ConfirmArgs(Args):
     confirm_token: str = Field(min_length=4, max_length=100)
     description: str = Field(min_length=1, max_length=4000, description="发起操作时返回的 description，原样传回")
@@ -519,19 +578,36 @@ async def t_list_rules(ctx: CallCtx, a: ListRulesArgs) -> Any:
     return {"jobs": await _host(c.list_jobs())}
 
 
+def _keep_newest(result: Dict[str, Any]) -> Dict[str, Any]:
+    """查最近的事件时超过返回上限：从最旧的开始去掉（通用裁剪砍的是列表末尾，正好是最新的那些）。"""
+    events = result["events"]
+    room = MAX_RESULT_CHARS - 300 - len(dumps({**result, "events": []}))
+    kept = 0
+    for event in reversed(events):
+        room -= len(dumps(event)) + 1
+        if room < 0:
+            break
+        kept += 1
+    if kept == len(events):
+        return result
+    return {**result, "events": events[len(events) - kept:], "truncated": True, "omitted_items": len(events) - kept}
+
+
 async def t_recent_events(ctx: CallCtx, a: RecentEventsArgs) -> Any:
     store = ctx.bridge.store
     if store is None or not store.is_open:
         raise ToolError("事件记录不可用（当前 DriveCat 版本不支持事件总线或插件未就绪）", "host_too_old")
+    where = wake_filter(ctx.key) if a.wake_only else "1"
     if a.ids:
-        rows = await asyncio.to_thread(store.by_ids, a.ids, a.wake_only)
+        rows = await asyncio.to_thread(store.by_ids, a.ids, where)
     elif a.after_id is not None:
-        rows = await asyncio.to_thread(store.after, a.after_id, a.limit, a.wake_only)
+        rows = await asyncio.to_thread(store.after, a.after_id, a.limit, where)
     else:
-        rows = await asyncio.to_thread(store.latest, a.limit, a.wake_only)
-    events = [{k: v for k, v in r.items() if k != "gap_before"} for r in rows]
+        rows = await asyncio.to_thread(store.latest, a.limit, where)
+    events = events_for_key(ctx.key, [{k: v for k, v in r.items() if k != "gap_before"} for r in rows])
     oldest, latest = await asyncio.to_thread(store.bounds)
-    return {"events": events, "oldest_id": oldest, "latest_id": latest}
+    result = {"events": events, "oldest_id": oldest, "latest_id": latest}
+    return result if a.ids or a.after_id is not None else _keep_newest(result)
 
 
 # ── 网盘整理 ──
@@ -803,6 +879,108 @@ async def t_job_action(ctx: CallCtx, a: JobActionArgs) -> Any:
     return await run()
 
 
+# ── 其他插件 ──
+
+
+async def _plugin_host(coro: Awaitable[Any]) -> Any:
+    """宿主跨插件方法的异常 → ToolError。不用 map_exception：它的说法是给网盘操作写的。"""
+    try:
+        return await coro
+    except NotImplementedError as exc:
+        before = bool(getattr(exc, "before_execution", False))
+        msg = ("该插件接口返回流式数据，暂不支持跨插件调用（未执行）"
+               if before else "该插件接口返回流式或二进制数据，暂不支持跨插件调用")
+        raise ToolError(msg, "unsupported", before_execution=before)
+    except TimeoutError:
+        raise ToolError("插件接口没有在限定时间内返回，请缩小查询范围，或调大 timeout（最多 60 秒）后再试", "busy")
+    except Exception as exc:
+        codes = ((PermissionError, "forbidden"), (LookupError, "not_found"), (ValueError, "rejected"))
+        code = next((c for cls, c in codes if isinstance(exc, cls)), "host_error")
+        raise ToolError(redact_text(str(exc)) or type(exc).__name__, code)
+
+
+def _plugin_reply(result: Dict[str, Any]) -> Dict[str, Any]:
+    """插件接口的返回：内容脱敏并裁剪到工具结果上限，状态码等外层字段始终保留。"""
+    if "data" not in result:  # 写操作超时，没有内容
+        return result
+    reply = {k: v for k, v in result.items() if k != "data"}
+    data = redact(result["data"])
+    room = MAX_RESULT_CHARS - len(dumps(reply)) - 200
+    if isinstance(data, str) and len(data) > room // 2:  # 纯文本直接截断；换行、引号转义后会变长，留一半余量
+        fitted = {"data": clip(data, room // 2), "truncated": True}
+    else:
+        fitted = fit_payload({"data": data}, room)
+    if fitted.get("truncated"):
+        reply.setdefault("message", "内容过长，只返回了一部分，不能用来写回；可以用 query 缩小范围")
+    return {**reply, **fitted}
+
+
+async def t_list_plugins(ctx: CallCtx, a: ListPluginsArgs) -> Any:
+    return {"plugins": await _plugin_host(ctx.context.list_plugins())}
+
+
+async def t_list_plugin_apis(ctx: CallCtx, a: ListPluginApisArgs) -> Any:
+    # 不脱敏：参数名叫 password 的字段说明不是密码
+    return {"plugin_id": a.plugin_id,
+            "apis": await _plugin_host(ctx.context.list_plugin_routes(a.plugin_id, path=a.path))}
+
+
+async def _call_plugin(
+    ctx: CallCtx, a: ReadPluginApiArgs, method: str, body: Any = None
+) -> Tuple[Dict[str, Any], bool]:
+    raw = await _plugin_host(
+        ctx.context.call_plugin_api(a.plugin_id, method, a.path, query=a.query, body=body, timeout=a.timeout))
+    before_execution = bool(raw.get("before_execution"))
+    if "before_execution" in raw:
+        raw = {k: v for k, v in raw.items() if k != "before_execution"}
+    return await asyncio.to_thread(_plugin_reply, raw), before_execution  # 内容最多 1 MiB，处理要几百毫秒，不能占着主事件循环
+
+
+async def t_read_plugin_api(ctx: CallCtx, a: ReadPluginApiArgs) -> Any:
+    reply, _ = await _call_plugin(ctx, a, "GET")
+    return reply
+
+
+# 宿主在插件执行之前就拒绝了（没有权限、没有这个接口、参数不合法……）
+_NOT_STARTED = ("forbidden", "not_found", "rejected")
+
+
+async def t_call_plugin_api(ctx: CallCtx, a: CallPluginApiArgs) -> Any:
+    where = next(filter(None, (find_placeholder(getattr(a, name), name) for name in ("body", "query", "path"))), None)
+    if not where:
+        where = find_placeholder(unquote(a.path), "path")
+    if where:
+        raise ToolError(f"{clip(where, 200)} 里是打码或截断留下的占位内容，不是真实值，写进去会盖掉原来的设置，已拒绝。"
+                        "也不要去掉这个字段再试：除非接口说明写了不传就保留原值，否则原来的值会被清空。"
+                        "请用户提供真实值，或让用户到该插件的页面里改", "invalid_params")
+    # 先登记再调用：接口执行期间插件就可能上报事件。没有执行到就撤回，否则该插件之后的事件都会算到 AI 头上
+    mark = ctx.bridge.ai.record(f"AI 调用了该插件的接口 {a.method} {clip(a.path, 100)}", plugin_id=a.plugin_id)
+    try:
+        result, before_execution = await _call_plugin(ctx, a, a.method, a.body)
+    except ToolError as exc:
+        if exc.code in _NOT_STARTED or exc.before_execution:
+            ctx.bridge.ai.forget(mark)
+        if exc.code == "unsupported" and not exc.before_execution:
+            raise ToolError(f"{exc.message}。接口返回之前做的操作可能已经生效，请先查询状态", exc.code)
+        raise
+    if before_execution:
+        ctx.bridge.ai.forget(mark)  # 宿主标记请求在进入目标接口前被拒绝（如参数校验 422）
+    return result
+
+
+async def t_set_plugin_enabled(ctx: CallCtx, a: SetPluginEnabledArgs) -> Any:
+    mark = ctx.bridge.ai.record(f"AI {'启用' if a.enabled else '停用'}了该插件", plugin_id=a.plugin_id)
+    try:
+        result = await _plugin_host(ctx.context.set_plugin_enabled(a.plugin_id, a.enabled))
+    except ToolError as exc:
+        if exc.code in _NOT_STARTED:
+            ctx.bridge.ai.forget(mark)
+        raise
+    if not result["changed"]:  # 本来就是这个状态
+        ctx.bridge.ai.forget(mark)
+    return result
+
+
 async def t_confirm_action(ctx: CallCtx, a: ConfirmArgs) -> Any:
     entry = ctx.bridge.confirms.take(ctx.key, a.confirm_token, a.description)
     if not ctx.key.get("tiers", {}).get(entry["tier"]):
@@ -815,6 +993,7 @@ async def t_confirm_action(ctx: CallCtx, a: ConfirmArgs) -> Any:
 
 _RO = {"readOnlyHint": True, "destructiveHint": False, "openWorldHint": False}
 _RW = {"readOnlyHint": False, "destructiveHint": False, "openWorldHint": False}
+_DESTRUCTIVE = {"readOnlyHint": False, "destructiveHint": True, "openWorldHint": False}
 
 TOOLS: List[ToolSpec] = [
     ToolSpec("drives_status", "网盘状态", "read",
@@ -836,7 +1015,8 @@ TOOLS: List[ToolSpec] = [
              "列出同步规则（sync）、本地监控规则及监控服务状态（watch）、定时任务（jobs）。", ListRulesArgs,
              t_list_rules, any_caps=("sync.rules", "watcher.rules", "scheduler.jobs"), annotations=_RO),
     ToolSpec("recent_events", "最近事件", "read",
-             "查看 DriveCat 最近的事件（错误、同步完成、文件夹转存完成、启动等），或按唤醒消息里的事件 id 取详情。",
+             "查看 DriveCat 最近的事件（错误、同步完成、文件夹转存完成、启动、其他插件上报的事件等），"
+             "或按唤醒消息里的事件 id 取详情。",
              RecentEventsArgs, t_recent_events, caps=("events",), annotations=_RO),
     ToolSpec("make_dir", "创建目录", "organize",
              "在网盘上确保目录存在（可多级，已存在则复用，不会重复创建）。", MakeDirArgs, t_make_dir,
@@ -872,14 +1052,65 @@ TOOLS: List[ToolSpec] = [
     ToolSpec("delete_items", "删除文件", "delete",
              "删除同一目录下的文件 / 目录（一次最多 20 个）。只生成确认单，不会直接删除；需要用户同意后用 "
              "confirm_action 执行。", DeleteArgs, t_delete_items, annotations=_RW),
+    ToolSpec("list_plugins", "插件列表", "plugin_read",
+             "列出已安装的 DriveCat 插件：ID、名称、版本、是否启用（is_enabled）、是否加载成功（is_loaded）、可调用的接口数。"
+             "已启用但没有加载成功的，用 query_logs 查原因。", ListPluginsArgs, t_list_plugins,
+             caps=("plugins.read",), annotations=_RO),
+    ToolSpec("list_plugin_apis", "插件接口清单", "plugin_read",
+             "列出一个插件可以调用的接口。先不传 path 看清单，再传其中一个 path 看它的参数和请求体结构，然后才调用，不要猜。",
+             ListPluginApisArgs, t_list_plugin_apis, caps=("plugins.read",), annotations=_RO),
+    ToolSpec("read_plugin_api", "查询插件接口", "plugin_read",
+             "调用其他插件的 GET 接口读取数据（设置、状态、任务等）。status_code / ok 是该接口的响应状态，data 是内容，"
+             "密码、令牌等显示为 <redacted>；truncated=true 表示内容不完整。", ReadPluginApiArgs, t_read_plugin_api,
+             caps=("plugins.call",), annotations=_RO),
+    ToolSpec("call_plugin_api", "调用插件写接口", "plugin_control",
+             "调用其他插件的写接口（POST / PUT / PATCH / DELETE），可能修改设置、触发任务或删除数据。立即执行，没有预览和确认单，"
+             "只在用户明确要求时使用。修改设置要先用 read_plugin_api 读出完整内容，改好后整体写回；truncated=true 的结果"
+             "不完整，禁止写回；含 <redacted> 的请求会被拒绝，也不要去掉那个字段再写回（可能清空已保存的密码）。"
+             "返回 timed_out=true 表示结果未知，先查询状态，不要直接重试。",
+             CallPluginApiArgs, t_call_plugin_api, caps=("plugins.call",), annotations=_DESTRUCTIVE),
+    ToolSpec("set_plugin_enabled", "启用 / 停用插件", "plugin_control",
+             "启用或停用一个已安装的插件，立即执行，没有确认单，只在用户明确要求时使用。停用会中断它正在做的事。"
+             "不能停用 MCP 桥接自己，也不能安装、卸载插件。", SetPluginEnabledArgs, t_set_plugin_enabled,
+             caps=("plugins.manage",), annotations=_DESTRUCTIVE),
     ToolSpec("confirm_action", "确认高风险操作", "confirm",
              "执行此前返回 needs_confirmation 的高风险操作。必须先把 description 与 risk 告诉用户并得到明确同意；"
-             "无人值守时不要调用。", ConfirmArgs, t_confirm_action,
-             annotations={"readOnlyHint": False, "destructiveHint": True, "openWorldHint": False}),
+             "无人值守时不要调用。", ConfirmArgs, t_confirm_action, annotations=_DESTRUCTIVE),
 ]
 
 TOOL_MAP = {t.name: t for t in TOOLS}
-RISKY_TIERS = ("organize", "control", "delete")
+RISKY_TIERS = ("organize", "control", "delete")  # 会产生确认单的档
+
+
+def audit_arguments(tool: str, arguments: Any) -> Any:
+    """调用记录里写哪些参数。插件写接口的请求体里什么都可能有（密码、Cookie……），只记字段名，不记值。"""
+    if not isinstance(arguments, dict):
+        arguments = {"arguments": arguments}
+    if tool != "call_plugin_api" and "body" not in arguments:
+        return arguments
+    view: Dict[str, Any] = {}
+    for name, value in arguments.items():
+        if name in ("plugin_id", "method", "path") and isinstance(value, str):
+            view[name] = clip(value.split("?", 1)[0], 200)
+        elif isinstance(value, dict):
+            view[f"{name}_fields"] = [str(k) for k in value]
+        elif value is not None and name != "timeout":
+            view[f"{name}_type"] = type(value).__name__
+    return view
+
+
+def _outcome(result: Any) -> Tuple[bool, Optional[str], Optional[str]]:
+    """工具正常返回后怎么记调用记录：(是否成功, 失败原因, 备注)。"""
+    if not isinstance(result, dict):
+        return True, None, None
+    if result.get("needs_confirmation"):
+        return True, None, "needs_confirmation"
+    if result.get("timed_out"):
+        return False, "执行超时，结果未知", None
+    if "status_code" in result:  # 插件接口的响应
+        status = f"HTTP {result['status_code']}"
+        return (True, None, status) if result.get("ok") else (False, f"接口返回 {status}", None)
+    return True, None, None
 
 
 class ToolRegistry:
@@ -953,8 +1184,9 @@ class ToolRegistry:
             self.bridge.audit(key, name, arguments, ok=False, error=err.message,
                               ms=int((time.monotonic() - started) * 1000))
             raise err
-        note = "needs_confirmation" if isinstance(result, dict) and result.get("needs_confirmation") else None
-        self.bridge.audit(key, name, arguments, ok=True, note=note, ms=int((time.monotonic() - started) * 1000))
+        ok, error, note = _outcome(result)
+        self.bridge.audit(key, name, arguments, ok=ok, error=error, note=note,
+                          ms=int((time.monotonic() - started) * 1000))
         return fit_payload(result, MAX_RESULT_CHARS)
 
 

@@ -1,7 +1,7 @@
 {
   "name": "MCP 桥接",
   "author": "DriveCat",
-  "description": "把 DriveCat 交给 AI Agent 管理：以 MCP（Streamable HTTP）和 REST 接口提供网盘浏览、健康与配额、日志、任务进度、同步 / 转存 / 监控 / 定时任务控制等工具，并提供事件长轮询接口，可让 Paseo 等工具在出错或同步完成时唤醒常驻 Agent 自动排查。每把 API 密钥独立设置权限档（只读诊断 / 网盘整理 / 调度控制 / 物理删除），删除等高风险操作需要用户确认。需要较新版本的 DriveCat。",
+  "description": "把 DriveCat 交给 AI Agent 管理：以 MCP（Streamable HTTP）和 REST 接口提供网盘浏览、健康与配额、日志、任务进度、同步 / 转存 / 监控 / 定时任务控制、查看和控制其他插件等工具，并提供事件长轮询接口，可让 Paseo 等工具在出错、同步完成或其他插件上报事件时唤醒常驻 Agent 自动排查。每把 API 密钥独立设置权限档（只读诊断 / 网盘整理 / 调度控制 / 物理删除 / 查看插件 / 控制插件），删除文件等高风险操作需要用户确认。需要较新版本的 DriveCat。",
   "hooks": [],
   "permissions": [
     "drive.config.list",
@@ -19,6 +19,9 @@
     "sync.run",
     "watcher.toggle",
     "scheduler.control",
+    "plugin.read",
+    "plugin.call",
+    "plugin.manage",
     "fs.read",
     "fs.write"
   ],

@@ -3,6 +3,8 @@
 - 订阅在主进程（宿主 EventBus），async handler 在主事件循环上执行：分类、脱敏、截断后放到线程里写库，
   写完唤醒挂起的长轮询（asyncio.Event 只在事件循环线程上操作）。
 - 表用 AUTOINCREMENT 主键做游标：id 单调、重启后继续递增；只保留最近 MAX_ROWS 条。
+- plugin_event 是其他插件用 context.events.emit 上报的事件，来源由宿主填写；每个插件每小时最多唤醒 Agent 几次，
+  超出的照常记录、不唤醒。没有「查看插件」权限的密钥拿不到附加数据，也不会被唤醒。
 - gap：游标之后有事件被环形表淘汰，或宿主队列溢出（信封 dropped 变大）。
 - reset：游标比最新 id 还大（插件数据被清空 / 重装），从最旧开始返回。
 """
@@ -12,21 +14,26 @@ import json
 import sqlite3
 import threading
 import time
+from collections import deque
+from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
+from typing import Any, Callable, Deque, Dict, Iterable, List, Optional, Tuple
 
 from mcpbridge_common import dumps, fit_payload, redact
 
 MAX_ROWS = 2000
 MAX_EVENT_DATA_CHARS = 4000
 AI_WINDOW_SECONDS = 1800
+# 每个插件上报的事件，滚动 1 小时内最多唤醒 Agent 这么多次
+PLUGIN_WAKES_PER_HOUR = 3
 
-# 可订阅的事件与默认开关（默认记录 4 类低频关键事件；on_startup 只记录不唤醒）
+# 可订阅的事件与默认开关（默认记录 5 类低频关键事件；on_startup 只记录不唤醒）
 EVENT_DEFAULTS = {
     "on_error": True,
     "after_sync": True,
     "after_folder_transfer": True,
     "on_startup": True,
+    "plugin_event": True,
     "after_upload": False,
     "after_transfer": False,
     "on_shutdown": False,
@@ -37,6 +44,7 @@ EVENT_LABELS = {
     "after_sync": "同步一轮完成",
     "after_folder_transfer": "文件夹转存完成",
     "on_startup": "DriveCat 启动（只记录）",
+    "plugin_event": "其他插件上报的事件",
     "after_upload": "单个文件上传完成（量大，只记录不唤醒）",
     "after_transfer": "单个文件转存完成（量大，只记录不唤醒）",
     "on_shutdown": "DriveCat 关闭（只记录）",
@@ -87,11 +95,30 @@ def classify(name: str, data: Dict[str, Any]) -> Tuple[str, bool, str]:
         return name, False, f"DriveCat 已启动（版本 {_s(data, 'version')}）"
     if name == "on_shutdown":
         return name, False, "DriveCat 正在关闭"
+    if name == "plugin_event":
+        plugin_id = _s(data, "plugin_id")
+        return (f"plugin:{plugin_id}:{_s(data, 'kind')}", bool(data.get("wake", False)),
+                f"[{_s(data, 'plugin_name', plugin_id)}] {_s(data, 'summary', '')}")
     if name == "after_upload":
         return name, False, f"上传完成：{_s(data, 'filename')} → {_s(data, 'drive_name')}"
     if name == "after_transfer":
         return name, False, f"转存完成：{_s(data, 'filename')}"
     return name, False, name
+
+
+def events_for_key(key: Dict[str, Any], events: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """没有「查看插件」权限的密钥（含升级前建的）：其他插件上报的事件去掉附加数据，也不唤醒 Agent。"""
+    if (key.get("tiers") or {}).get("plugin_read"):
+        return events
+    return [{**e, "data": {}, "wake": False} if e["name"] == "plugin_event" else e for e in events]
+
+
+def wake_filter(key: Dict[str, Any]) -> str:
+    """只查会唤醒这把密钥的事件时用的 SQL 条件，与 events_for_key 一致。必须在查询时过滤：查出来再去掉，
+    LIMIT 会先被去掉的那些占满，真正的错误反而查不到。"""
+    if (key.get("tiers") or {}).get("plugin_read"):
+        return "wake = 1"
+    return "wake = 1 AND name != 'plugin_event'"
 
 
 class AiActions:
@@ -105,14 +132,17 @@ class AiActions:
         now = self._clock()
         self._items = [i for i in self._items if now - i[0] <= AI_WINDOW_SECONDS][-500:]
 
-    def record(self, note: str, **refs: Any) -> None:
-        """refs：sync_rule_id / batch_id / task_id / upload_task_id 等，与事件 data 里的字段同名。"""
+    def record(self, note: str, **refs: Any) -> List[Tuple[float, str, str, str]]:
+        """refs：sync_rule_id / batch_id / task_id / upload_task_id / plugin_id 等，与事件 data 里的字段同名。
+        返回登记的条目，操作最后没有执行时交给 forget 撤回。"""
         self._prune()
         now = self._clock()
-        for field, value in refs.items():
-            if value is None:
-                continue
-            self._items.append((now, field, _norm_ref(field, value), note))
+        added = [(now, field, _norm_ref(field, value), note) for field, value in refs.items() if value is not None]
+        self._items += added
+        return added
+
+    def forget(self, added: List[Tuple[float, str, str, str]]) -> None:
+        self._items = [i for i in self._items if not any(i is item for item in added)]
 
     def match(self, data: Dict[str, Any]) -> Optional[str]:
         self._prune()
@@ -138,10 +168,11 @@ class EventStore:
         self._max_rows = max_rows
         self._lock = threading.Lock()
         self._conn: Optional[sqlite3.Connection] = None
+        self._closed = False
 
     def open(self) -> None:
         with self._lock:
-            if self._conn is not None:
+            if self._conn is not None or self._closed:
                 return
             conn = sqlite3.connect(str(self._path), check_same_thread=False, timeout=10)
             try:
@@ -157,8 +188,14 @@ class EventStore:
             conn.commit()
             self._conn = conn
 
+    def request_close(self) -> None:
+        """非阻塞标记关闭，防止尚未进锁的 open() 再打开连接。"""
+        self._closed = True
+
     def close(self) -> None:
+        self._closed = True
         with self._lock:
+            self._closed = True
             if self._conn is not None:
                 try:
                     self._conn.close()
@@ -216,44 +253,48 @@ class EventStore:
 
     _COLS = "id, name, ts, kind, wake, ai_note, summary, data, gap_before"
 
-    def after(self, after_id: int, limit: int, wake_only: bool = False) -> List[Dict[str, Any]]:
-        wake = " AND wake = 1" if wake_only else ""
-        return self._rows(f"SELECT {self._COLS} FROM events WHERE id > ?{wake} ORDER BY id LIMIT ?",
+    # where：附加的 SQL 条件（代码里的常量，见 wake_filter）
+
+    def after(self, after_id: int, limit: int, where: str = "1") -> List[Dict[str, Any]]:
+        return self._rows(f"SELECT {self._COLS} FROM events WHERE id > ? AND {where} ORDER BY id LIMIT ?",
                           (after_id, limit))
 
-    def latest(self, limit: int, wake_only: bool = False) -> List[Dict[str, Any]]:
-        where = "WHERE wake = 1" if wake_only else ""
-        rows = self._rows(f"SELECT {self._COLS} FROM events {where} ORDER BY id DESC LIMIT ?", (limit,))
+    def latest(self, limit: int, where: str = "1") -> List[Dict[str, Any]]:
+        rows = self._rows(f"SELECT {self._COLS} FROM events WHERE {where} ORDER BY id DESC LIMIT ?", (limit,))
         return list(reversed(rows))
 
-    def by_ids(self, ids: List[int], wake_only: bool = False) -> List[Dict[str, Any]]:
+    def by_ids(self, ids: List[int], where: str = "1") -> List[Dict[str, Any]]:
         ids = [int(i) for i in ids][:100]
         if not ids:
             return []
         marks = ",".join("?" for _ in ids)
-        wake = " AND wake = 1" if wake_only else ""
-        return self._rows(f"SELECT {self._COLS} FROM events WHERE id IN ({marks}){wake} ORDER BY id", ids)
+        return self._rows(f"SELECT {self._COLS} FROM events WHERE id IN ({marks}) AND {where} ORDER BY id", ids)
 
 
 class EventHub:
     """接收宿主事件、写库、唤醒长轮询；管理订阅开关。"""
 
-    def __init__(self, store: EventStore, ai: AiActions, logger: Any = None):
+    def __init__(self, store: EventStore, ai: AiActions, logger: Any = None,
+                 clock: Callable[[], float] = time.monotonic):
         self.store = store
         self.ai = ai
         self.logger = logger
         self.closed = False
+        self._clock = clock
+        self._plugin_wakes: Dict[str, Deque[float]] = {}  # plugin_id → 最近 1 小时内唤醒的时间
         self._signal = asyncio.Event()
         self._last_dropped = 0
         self._lost_writes = False  # 有事件没写进库：下一条写成功的事件标 gap_before
         self._unsubscribers: Dict[str, Callable[[], None]] = {}
         self._events_api: Any = None
+        self._unsupported: Tuple[str, ...] = ()
 
     # ── 订阅 ──
 
-    def attach(self, events_api: Any, toggles: Dict[str, bool]) -> List[str]:
-        """绑定宿主的 context.events 并按开关订阅，返回订阅失败的说明。"""
+    def attach(self, events_api: Any, toggles: Dict[str, bool], unsupported: Iterable[str] = ()) -> List[str]:
+        """绑定宿主的 context.events 并按开关订阅，返回订阅失败的说明。unsupported：当前宿主没有的事件，直接跳过。"""
         self._events_api = events_api
+        self._unsupported = tuple(unsupported)
         return self.apply(toggles)
 
     def apply(self, toggles: Dict[str, bool]) -> List[str]:
@@ -261,6 +302,8 @@ class EventHub:
         if self._events_api is None or self.closed:
             return problems
         for name in EVENT_DEFAULTS:
+            if name in self._unsupported:
+                continue
             want = bool(toggles.get(name, EVENT_DEFAULTS[name]))
             has = name in self._unsubscribers
             if want and not has:
@@ -282,6 +325,36 @@ class EventHub:
 
     # ── 接收 ──
 
+    def restore_wakes(self) -> None:
+        """唤醒次数接着重启前的算：最近 1 小时内唤醒过的事件仍占名额。订阅之前调用（读库，放在线程里）。"""
+        now, clock = datetime.now(timezone.utc), self._clock()
+        for row in self.store.latest(MAX_ROWS, "wake = 1 AND name = 'plugin_event'"):
+            try:
+                age = (now - datetime.fromisoformat(row["ts"])).total_seconds()
+            except (TypeError, ValueError):
+                continue
+            if 0 <= age < 3600:
+                self._plugin_wakes.setdefault(str(row["data"].get("plugin_id")), deque()).append(clock - age)
+
+    def _allow_plugin_wake(self, plugin_id: str) -> bool:
+        now = self._clock()
+        wakes = self._plugin_wakes.setdefault(plugin_id, deque())
+        while wakes and now - wakes[0] >= 3600:
+            wakes.popleft()
+        if len(wakes) >= PLUGIN_WAKES_PER_HOUR:
+            return False
+        wakes.append(now)
+        return True
+
+    @staticmethod
+    def _clean_data(name: str, data: Dict[str, Any]) -> Dict[str, Any]:
+        """脱敏并裁剪到 MAX_EVENT_DATA_CHARS。plugin_event 只裁插件自己带的 data，来源、类型、级别始终完整。"""
+        if name != "plugin_event":
+            return fit_payload(redact(data), MAX_EVENT_DATA_CHARS)
+        outer = redact({k: v for k, v in data.items() if k != "data"})
+        room = MAX_EVENT_DATA_CHARS - len(dumps(outer)) - 20
+        return {**outer, "data": fit_payload(redact(data.get("data")), room)}
+
     async def handle(self, event: Dict[str, Any]) -> None:
         """宿主 EventBus 的 async handler（主事件循环）。"""
         if self.closed:
@@ -293,15 +366,16 @@ class EventHub:
             dropped = self._last_dropped
         gap_before = dropped > self._last_dropped or self._lost_writes
         kind, wake, summary = classify(name, data)
-        clean = fit_payload(redact(data), MAX_EVENT_DATA_CHARS)
+        if name == "plugin_event" and wake:
+            wake = self._allow_plugin_wake(str(data.get("plugin_id")))
         row = {
             "name": name,
             "ts": event.get("ts"),
             "kind": kind,
             "wake": wake,
-            "ai_note": self.ai.match(data),
+            "ai_note": redact(self.ai.match(data)),
             "summary": redact(summary)[:500],
-            "data": clean,
+            "data": self._clean_data(name, data),
             "gap_before": gap_before,
         }
         try:

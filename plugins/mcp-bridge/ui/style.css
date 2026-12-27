@@ -198,7 +198,8 @@ input[readonly] { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, mo
 body[data-resizing] .log-list { max-height: none; }
 .log-row { padding: 6px 0; border-bottom: 1px solid var(--dc-border); font-size: 12px; }
 .log-row:last-child { border-bottom: 0; }
-.log-head { display: flex; gap: 8px; color: var(--dc-text-tertiary); }
+.log-head { display: flex; flex-wrap: wrap; gap: 0 8px; color: var(--dc-text-tertiary); }
+.log-head code { min-width: 0; overflow-wrap: anywhere; }
 .log-body { margin-top: 2px; color: var(--dc-text-primary); word-break: break-all; }
 .log-args { color: var(--dc-text-tertiary); font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
 

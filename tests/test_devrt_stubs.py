@@ -1,12 +1,15 @@
 """DevRT 存根与宿主阶段 1 契约对齐：能力探测、DriveProxy、吊销、事件总线、MockDrive / MockHost 行为。"""
 import asyncio
+import json
 import logging
 import os
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
@@ -43,12 +46,14 @@ class StubContractTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_capabilities_and_permission_sets_match_host(self):
         ctx = make_ctx([], self.tmp.name)
-        self.assertEqual(ctx.api_version, 2)
+        self.assertEqual(ctx.api_version, 3)
         self.assertIn("events", ctx.capabilities)
         self.assertIn("uninstall_purges_data", ctx.capabilities)
-        self.assertEqual(len(stubs.HOST_CAPABILITIES), 20)
+        self.assertIn("events.plugin_emit", ctx.capabilities)
+        self.assertEqual(len(stubs.HOST_CAPABILITIES), 24)
         for perm in ("drive.move", "drive.status.read", "log.read", "task.read", "task.cancel", "task.retry",
-                     "transfer.create", "sync.run", "watcher.toggle", "scheduler.control"):
+                     "transfer.create", "sync.run", "watcher.toggle", "scheduler.control",
+                     "plugin.read", "plugin.call", "plugin.manage"):
             self.assertIn(perm, stubs.KNOWN_PERMISSIONS)
         backend = os.environ.get("DRIVECAT_BACKEND")
         host_base = Path(backend) / "app" / "plugin" / "permissions.py" if backend else None
@@ -63,8 +68,9 @@ class StubContractTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(ns["HOST_API_VERSION"], stubs.HOST_API_VERSION)
             self.assertEqual(_literal(host_base.with_name("base.py"), "PERMISSION_MAP"),
                              stubs.DriveProxy.PERMISSION_MAP)
-            self.assertEqual(_literal(host_base.with_name("events.py"), "EVENT_PERMISSIONS"),
-                             stubs.EVENT_PERMISSIONS)
+            events = host_base.with_name("events.py")
+            for name in ("EVENT_PERMISSIONS", "EMIT_BURST", "EMIT_REFILL_SECONDS", "EMIT_LEVELS", "EMIT_SUMMARY_LIMIT"):
+                self.assertEqual(_literal(events, name), getattr(stubs, name), name)
 
     async def test_drive_proxy_permissions_and_revocation(self):
         ctx = make_ctx(["drive.list", "drive.move", "drive.config.list"], self.tmp.name)
@@ -215,6 +221,56 @@ class StubContractTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("transfer-98", res["skipped"][0]["reason"])
 
 
+    async def test_other_plugins_follow_host_conventions(self):
+        ctx = make_ctx(["plugin.read", "plugin.call", "plugin.manage"], self.tmp.name)
+        plugins = {p["name"]: p for p in await ctx.list_plugins()}
+        active, stopped = plugins["示例下载器"], plugins["示例通知"]
+        self.assertEqual(set(active), {"plugin_id", "name", "version", "author", "description", "source",
+                                       "is_enabled", "is_loaded", "is_self", "route_count"})
+        self.assertEqual([p["is_self"] for p in plugins.values()].count(True), 1)
+        pid = active["plugin_id"]
+        brief = await ctx.list_plugin_routes(pid)
+        self.assertEqual((len(brief), set(brief[0])), (active["route_count"], {"method", "path", "summary"}))
+        create = next(r for r in await ctx.list_plugin_routes(pid, path="/tasks") if r["method"] == "POST")
+        self.assertEqual(create["body_schema"]["required"], ["url"])
+
+        got = await ctx.call_plugin_api(pid, "post", "/tasks", body={"url": "u"})
+        self.assertEqual((got["method"], got["status_code"], got["ok"], got["data"]), ("POST", 200, True, {"id": 2, "url": "u"}))
+        gone = await ctx.call_plugin_api(pid, "DELETE", "/tasks/7")
+        self.assertEqual((gone["status_code"], gone["ok"], gone["data"]), (204, True, None))
+        ctx.host.plugin_routes[pid][0]["reply"] = (404, {"detail": "没有任务"})
+        self.assertEqual((await ctx.call_plugin_api(pid, "GET", "/tasks"))["ok"], False)
+        for args, error in (((pid, "GET", "/nope"), LookupError), ((pid, "PUT", "/tasks"), ValueError),
+                            ((pid, "HEAD", "/tasks"), ValueError), ((pid, "GET", "/tasks?x=1"), ValueError),
+                            ((pid, "GET", "/tasks/7/log"), NotImplementedError), (("0" * 16, "GET", "/tasks"), LookupError),
+                            ((stopped["plugin_id"], "GET", "/x"), ValueError), ((ctx.plugin_id, "GET", "/x"), PermissionError)):
+            with self.assertRaises(error, msg=args):
+                await ctx.call_plugin_api(*args)
+        with self.assertRaises(LookupError):  # %2F 解码后是 /，{task_id} 不能含 /，同宿主
+            await ctx.call_plugin_api(pid, "DELETE", "/tasks/1%2F2")
+        ctx.host.plugin_routes[pid].append(ctx.host._route("GET", "/files/{name:path}", "", (200, {"rows": [1]})))
+        for _ in range(2):  # {x:path} 可以含 /；改返回值不影响下一次
+            reply = await ctx.call_plugin_api(pid, "GET", "/files/a/b%2Fc")
+            self.assertEqual(reply["data"], {"rows": [1]})
+            reply["data"]["rows"].append(2)
+        for bad in ({"query": {"a": {"b": 1}}}, {"body": {"n": float("nan")}}, {"timeout": 0}):
+            with self.assertRaises(ValueError, msg=bad):
+                await ctx.call_plugin_api(pid, "POST", "/tasks", **bad)
+
+        self.assertEqual(await ctx.set_plugin_enabled(pid, False),
+                         {"plugin_id": pid, "is_enabled": False, "is_loaded": False, "changed": True})
+        self.assertFalse((await ctx.set_plugin_enabled(pid, False))["changed"])
+        with self.assertRaises(PermissionError):
+            await ctx.set_plugin_enabled(ctx.plugin_id, False)
+        self.assertFalse((await ctx.set_plugin_enabled(ctx.plugin_id, True))["changed"])
+        with self.assertRaises(LookupError):
+            await ctx.set_plugin_enabled("0" * 16, True)
+        for call in (lambda c: c.list_plugins(), lambda c: c.list_plugin_routes(pid),
+                     lambda c: c.call_plugin_api(pid, "GET", "/tasks"), lambda c: c.set_plugin_enabled(pid, True)):
+            with self.assertRaises(PermissionError):
+                await call(make_ctx([], self.tmp.name))
+
+
 class EventBusTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -247,6 +303,52 @@ class EventBusTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(ctx.events.supported_events, sorted(stubs.EVENT_PERMISSIONS))
         ok = make_ctx(["task.read"], self.tmp.name)
         ok.events.subscribe("after_sync", handler)  # task.read 也能订阅 after_sync
+
+    async def test_emit_reports_to_other_plugins_only(self):
+        bus = stubs.DevEventBus()
+        make = lambda pid, perms, name="": stubs.PluginContext(  # noqa: E731
+            pid, perms, None, self.tmp.name, logging.getLogger("t"), MockDrive(), event_bus=bus, plugin_name=name)
+        sender, reader = make("p1", ["plugin.read"], "下载器"), make("p2", ["plugin.read"])
+        mine, got = [], []
+        sender.events.subscribe("plugin_event", mine.append)
+        reader.events.subscribe("plugin_event", got.append)
+        with self.assertRaises(PermissionError):
+            make("p3", ["task.read"]).events.subscribe("plugin_event", got.append)
+        self.assertTrue(sender.events.emit("job.failed", "第一行\n第二行", data={"id": 1}, level="error"))
+        self.assertTrue(sender.events.emit("job.done", "完成"))
+        await bus.drain()
+        self.assertEqual(mine, [])  # 不发回给自己
+        self.assertEqual(got[0]["data"], {"plugin_id": "p1", "plugin_name": "下载器", "kind": "job.failed",
+                                          "summary": "第一行 第二行", "level": "error", "wake": True, "data": {"id": 1}})
+        self.assertFalse(got[1]["data"]["wake"])
+        for args, kwargs in ((("a b", "s"), {}), (("k", " "), {}), (("k", "s"), {"level": "debug"}), (("k", "s"), {"wake": 1}),
+                             (("k", "s"), {"data": {"x": float("nan")}}), (("k", "s"), {"data": {"x": "a" * 9000}})):
+            with self.assertRaises(ValueError):
+                sender.events.emit(*args, **kwargs)
+        self.assertEqual([sender.events.emit("k", "s") for _ in range(10)], [True] * 8 + [False] * 2)
+        sender.revoke()
+        with self.assertRaises(PermissionError):
+            sender.events.emit("k", "s")
+
+    async def test_event_consumer_does_not_inherit_publisher_contextvars(self):
+        import contextvars
+
+        probe = contextvars.ContextVar("devrt_probe", default="clean")
+        bus = stubs.DevEventBus()
+        ctx = make_ctx(["plugin.read"], self.tmp.name)
+        ctx.event_bus = bus
+        seen = []
+
+        async def handler(event):
+            seen.append(probe.get())
+
+        ctx.events.subscribe("on_error", handler)
+        token = probe.set("leaked")
+        try:
+            await bus.emit("on_error", {"x": 1})
+        finally:
+            probe.reset(token)
+        self.assertEqual(seen, ["clean"])
 
     async def test_sync_handler_runs_off_loop_and_queue_overflow_counts_dropped(self):
         ctx = make_ctx([], self.tmp.name)
@@ -381,6 +483,38 @@ class EventBusTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(payload["sync_rule_id"], 1)
 
 
+# 在 on_load、on_load 创建的后台任务、on_unload 里各停用一次 DevRT 的示例插件
+TOGGLER = """
+import asyncio
+from app.plugin.base import PluginInterface
+
+results = {}
+
+
+class Plugin(PluginInterface):
+    def get_meta(self):
+        return None
+
+    async def toggle(self, when):
+        try:
+            results[when] = (await self.context.set_plugin_enabled("a1b2c3d4e5f60718", False))["changed"]
+        except RuntimeError as exc:
+            results[when] = str(exc)
+
+    async def on_load(self, context):
+        self.context = context
+        await self.toggle("load")
+        self.task = asyncio.create_task(self.later())
+
+    async def later(self):
+        await asyncio.sleep(0.02)
+        await self.toggle("later")
+
+    async def on_unload(self):
+        await self.toggle("unload")
+"""
+
+
 class DevrtServerTests(unittest.TestCase):
     def test_event_endpoint_and_lifecycle(self):
         import devrt.server as server
@@ -406,6 +540,27 @@ class DevrtServerTests(unittest.TestCase):
                 self.assertEqual(names(1), names(2))
                 self.assertEqual([e["name"] for e in events], ["on_startup", "on_error"])
                 self.assertEqual(events[0]["data"], {"version": "devrt"})
+
+    def test_lifecycle_hooks_cannot_toggle_plugins(self):
+        import devrt.server as server
+        from fastapi.testclient import TestClient
+
+        with tempfile.TemporaryDirectory() as tmp:
+            plugin_dir = Path(tmp) / "toggler"
+            plugin_dir.mkdir()
+            (plugin_dir / "manifest.json").write_text(json.dumps({"name": "t", "permissions": ["plugin.manage"]}))
+            (plugin_dir / "main.py").write_text(TOGGLER, encoding="utf-8")
+            with mock.patch.object(server, "DATA_DIR", Path(tmp) / "data"):
+                app = server.create_app(plugin_dir)
+            self.addCleanup(sys.path.remove, str(plugin_dir))
+            results = sys.modules["_devrt_plugin_toggler"].results
+            with TestClient(app):
+                for _ in range(200):
+                    if "later" in results:
+                        break
+                    time.sleep(0.01)
+        refused = "on_load / on_unload 执行期间不能启停插件，请等它结束后再操作"
+        self.assertEqual(results, {"load": refused, "later": True, "unload": refused})
 
 
 if __name__ == "__main__":

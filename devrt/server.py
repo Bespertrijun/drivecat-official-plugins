@@ -179,6 +179,7 @@ def create_app(plugin_dir: Path) -> FastAPI:
         mock_drive=mock_drive,
         drives=mock_drives_list,
         db_store=mock_db_store,
+        plugin_name=plugin_name,
     )
     # trigger_sync / create_transfer 之后约 1 秒发一条 after_sync / after_transfer，方便看事件链路
     context.host.simulate_events = True
@@ -219,7 +220,7 @@ def create_app(plugin_dir: Path) -> FastAPI:
     @app.on_event("startup")
     async def _mount_plugin():
         context.event_bus.bind_loop(asyncio.get_running_loop())  # 宿主在 load_all 一开始就绑定
-        await plugin_instance.on_load(context)
+        await stubs.run_lifecycle_hook(plugin_instance.on_load, context)
         print(f"  ✓ Plugin loaded, routes mounted")
         for r in context._registered_routers:
             print(f"    → {r}")
@@ -230,7 +231,7 @@ def create_app(plugin_dir: Path) -> FastAPI:
     async def _unload_plugin():
         try:
             await context.event_bus.emit("on_shutdown", {})
-            await plugin_instance.on_unload()
+            await stubs.run_lifecycle_hook(plugin_instance.on_unload)
         except Exception as exc:
             print(f"  ✗ on_unload failed: {exc!r}")
         finally:

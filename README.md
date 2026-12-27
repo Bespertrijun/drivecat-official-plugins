@@ -353,6 +353,27 @@ for d in drives:
 
 ---
 
+#### `plugin.read` / `plugin.call` / `plugin.manage` — 其他插件（宿主 `api_version >= 3`）
+
+同样是 `context` 上的 async 方法，异常约定同上。
+
+| 权限 | 方法 | capability |
+|------|------|-----------|
+| `plugin.read` | `list_plugins()` → `[{plugin_id, name, version, author, description, source, is_enabled, is_loaded, is_self, route_count}]`（含已停用的；`is_enabled` 而未 `is_loaded`：加载失败，或宿主正在启动、还没轮到它） | `plugins.read` |
+| | `list_plugin_routes(plugin_id, *, path=None)` → 可以调用的接口 `[{method, path, summary}]`；传 `path`（清单里的路由模板）时另有 `description`、`path_params`、`query_params`、`body_schema` | `plugins.read` |
+| `plugin.call`（敏感） | `call_plugin_api(plugin_id, method, path, *, query=None, body=None, timeout=30)` → `{plugin_id, method, path, status_code, ok, data}`。`path` 相对 `/api/plugins/{plugin_id}`，按 URL 规则解码一次（参数值里的 `/` 写成 `%2F`） | `plugins.call` |
+| `plugin.manage`（敏感） | `set_plugin_enabled(plugin_id, enabled)` → `{plugin_id, is_enabled, is_loaded, changed}`；启用失败抛 `RuntimeError`，内容是原因；不能停用自己，不能在 `on_load` / `on_unload` 里调用 | `plugins.manage` |
+
+`call_plugin_api` 的规则：
+
+- 只能调用目标插件**需要登录**的接口（宿主代为放行，不用带令牌）。宿主自己的接口、`public=True` 的接口、标了 `plugin_api: False` 的接口（见 §5.5）都调不到；不能调用自己，不能循环调用，一条调用链最多 3 个插件。
+- 目标接口返回 4xx / 5xx 不抛异常：`ok=False`，`data` 是它返回的内容；空响应 `data=None`。没有匹配的接口抛 `LookupError`，方法不对或插件没启用抛 `ValueError`。
+- 请求体只能是 JSON，最大 512 KiB；表单和文件上传接口调不了。流式（SSE）/ 二进制响应抛 `NotImplementedError`；响应超过 1 MiB 时 `truncated=True`，JSON 内容不返回。
+- `timeout` 为 1–60 秒。GET 超时会取消并抛 `TimeoutError`；写操作超时**不取消**，留在后台跑完，返回 `timed_out=True`、`status_code=None`——结果未知，先查状态再决定，不要直接重试。
+- 不要在 `on_load` 里依赖其他插件：宿主启动时逐个加载，目标可能还没加载好（调用抛 `ValueError`）。用到时再调用，或订阅 `on_startup`（全部加载完后发一次；之后才启用的插件收不到）。
+
+---
+
 #### `fs.read` / `fs.write` — 文件存储
 
 通过 `context.get_fs()` 获取 `FileProxy`。所有操作限制在 `plugin_data/{plugin_id}/` 目录内，防止路径遍历。
@@ -676,8 +697,10 @@ from app.plugin.base import HookContext, PluginContext, PluginInterface, PluginM
 | 方法 | 签名 | 说明 |
 |------|------|------|
 | `get_meta` | `() → PluginMeta` | 返回插件元信息 |
-| `on_load` | `(context: PluginContext) → None` | 插件启用时调用，在此注册钩子和路由。抛异常或被取消时，已注册的事件订阅、钩子、路由、定时任务都会撤掉，context 作废（不会调 `on_unload`，自己打开的文件 / 连接要在 `on_load` 里自行清理）；下次启用会从磁盘重新导入插件 |
-| `on_unload` | `() → None` | 插件禁用/卸载时调用，清理自身资源 |
+| `on_load` | `(context: PluginContext) → None` | 插件启用时调用，在此注册钩子和路由。抛异常或被取消时，已注册的事件订阅、钩子、路由、定时任务都会撤掉，context 作废（不会调 `on_unload`，自己打开的文件 / 连接要在 `on_load` 里自行清理）；下次启用会从磁盘重新导入插件。最长 30 秒 |
+| `on_unload` | `() → None` | 插件禁用/卸载时调用，清理自身资源。最长 30 秒 |
+
+`on_load` / `on_unload` 超过 30 秒会被取消：`on_load` 按启用失败处理，`on_unload` 没做完的清理不再继续（宿主注册的东西照常撤掉）。连服务器、首次导入这类耗时的事放到后台任务或 `register_job` 里做。DevRT 不限时，要自己留意。
 
 ```python
 import json
@@ -768,6 +791,7 @@ handler 在宿主的独立进程池里执行（插件出错或卡住不会拖垮
 | `on_error` | 失败 / 错误发生，`data["source"]` 区分来源（见下） | 无 |
 
 > `after_*` 只代表成功，失败一律走 `on_error`，`data["source"]` 取值：`upload`（上传失败）、`transfer`（单个转存失败）、`folder_transfer`（文件夹转存有文件失败）、`sync_run`（同步一轮有文件失败，或中途出错时 `aborted=True`）、`sync`（同步扫描失败 / 中途出错）、`drive_auth`（网盘凭证失效）；`data["message"]` 为错误说明。`after_transfer` / `after_folder_transfer` / `after_sync` / `on_error` 在后台逐条分发，不阻塞业务流程。
+> `after_upload` 与 `after_transfer` 成功时均透传目标文件结果元数据：`result_file_id`、`result_parent_id`、`result_content_hash`（小写 40 位 SHA1）、`result_download_id`（115 为 pickcode）；驱动未返回或旧宿主时为 `None` / 缺失。
 
 #### 能力探测 — context.api_version / context.capabilities
 
@@ -775,13 +799,14 @@ handler 在宿主的独立进程池里执行（插件出错或卡住不会拖垮
 caps = getattr(context, "capabilities", frozenset())   # 旧版宿主没有这两个属性
 if "events" in caps:
     ...
-version = getattr(context, "api_version", 1)            # 当前为 2
+version = getattr(context, "api_version", 1)            # 当前为 3
 ```
 
 capability 全集：`public_router`、`events`、`context_revocation`、`drive.list_files_page`、`drive.search_files`、
 `drive.get_ancestors`、`drive.move`、`drives.health`、`drives.daily_quota`、`balance_rules.list`、`logs.query`、
 `tasks.progress`、`tasks.activity`、`tasks.cancel`、`tasks.retry`、`transfer.create`、`sync.rules`、`watcher.rules`、
-`scheduler.jobs`、`uninstall_purges_data`（卸载插件时宿主一并删除 `plugin_data/<插件ID>/`）。
+`scheduler.jobs`、`uninstall_purges_data`（卸载插件时宿主一并删除 `plugin_data/<插件ID>/`）、
+`plugins.read`、`plugins.call`、`plugins.manage`、`events.plugin_emit`（后 4 个从 `api_version` 3 起有）。
 建议缺能力时降级（隐藏对应功能、页面提示升级），不要直接报错。
 
 **context 吊销**（`context_revocation`）：插件禁用 / 卸载后，宿主依次调用 `on_unload` → 注销钩子 → 摘路由 → 吊销 context。
@@ -804,12 +829,34 @@ unsubscribe = context.events.subscribe("on_error", on_error)   # 返回退订函
 | `after_upload` / `after_transfer` / `after_folder_transfer` | `drive.upload` 或 `task.read` |
 | `after_sync` | `drive.sync` 或 `task.read` |
 | `on_error` / `on_startup` / `on_shutdown` | 无 |
+| `plugin_event`（其他插件用 `context.events.emit` 上报的，见下） | `plugin.read` |
 
 - `data` 与同名钩子相同（见上表），每个 handler 拿一份深拷贝。
 - `async` handler 在主事件循环上执行（不要做阻塞 IO，用 `asyncio.to_thread`）；普通函数每次在一个临时守护线程里执行（同一插件的事件依次处理，不并发）。
 - 每个插件一个有界队列（1000 条，满了丢最旧的并累加 `dropped`；`dropped` 比上一条大说明中间丢过事件）；单条处理最长 30 秒——普通函数返回协程时，线程执行和等协程共用这 30 秒。
 - 超时的普通函数线程没法强行结束：每个插件最多容忍 2 个超时后仍没返回的线程，到上限后跳过该插件的普通函数 handler 并记日志（计数停用再启用也不清零）；起不了新线程时这条事件跳过。
 - 宿主启动时就把总线绑定到主事件循环：在 `on_load` 里从工作线程或临时事件循环订阅也可以；`on_startup` 只在宿主启动加载插件后发一次。
+
+##### 上报自己的事件 — context.events.emit（`events.plugin_emit`）
+
+插件里发生了值得关注的事，可以上报给订阅了 `plugin_event` 的插件。MCP 桥接就靠它把事件转给 AI，需要时唤醒常驻 Agent。不需要任何权限：
+
+```python
+if "events.plugin_emit" in getattr(context, "capabilities", frozenset()):
+    context.events.emit("sync.failed", "3 个文件同步失败", level="error", data={"rule_id": 5})
+```
+
+| 参数 | 说明 |
+|------|------|
+| `kind` | 事件类型，字母、数字和 `_ . -`，最多 64 个字符 |
+| `summary` | 一句话说明，压成一行，超过 300 字截断 |
+| `data` | 附加数据，能转成 JSON 的 dict，最多 8 KiB。不要放密码、令牌 |
+| `level` | `info`（默认）/ `warning` / `error` |
+| `wake` | 是否需要 AI 马上处理。默认 `warning` / `error` 需要、`info` 只记录；传 `True` / `False` 可以覆盖 |
+
+- 参数不对抛 `ValueError`。每个插件最多连发 10 条，之后每 10 秒 1 条，超出的丢弃并返回 `False`，不抛异常。
+- 来源（`plugin_id`、`plugin_name`）由宿主填写。订阅方收到的 `data` 是 `{plugin_id, plugin_name, kind, summary, level, wake, data}`；自己上报的事件不会发回给自己。
+- MCP 桥接对每个插件每小时最多唤醒 3 次，超出的只记录。请只在真的需要处理时唤醒，不要每个文件报一条。
 
 #### context.list_drives() — 枚举网盘配置
 
@@ -1136,6 +1183,21 @@ UI 端通过 `DriveCat.api(method, path, body)` 调用，`path` 只需写 `/{pre
 - 确实需要免登录的接口（如接收外部服务回调），把它们放进单独的路由器，用 `register_router(router, prefix, public=True)` 注册；插件必须自己校验请求来源（签名、密钥等），宿主会记一条警告日志。
 - 旧版宿主不会替插件加鉴权。官方插件都在路由器上再挂一层 `Depends(get_current_user)`（见各插件 `main.py` 的 `_auth_dependencies()`），保证在旧版宿主上同样需要登录；同一请求里 FastAPI 只执行一次，不会重复校验。
 
+**被其他插件调用**：宿主 `api_version >= 3` 时，有 `plugin.call` 权限的插件（如 MCP 桥接，背后是 AI）可以调用你的插件里需要登录的接口，等同于用户在页面上操作：
+
+- 不想被这样调用的接口（管理密钥、导出凭证、不可恢复的删除等），在路由上写 `openapi_extra={"plugin_api": False}`，它就不会出现在接口清单里，也调不到：
+
+  ```python
+  @router.get("/export-key", openapi_extra={"plugin_api": False})
+  ```
+
+  `include_in_schema=False` 只是不列进清单，知道地址仍能调用，不能用来禁止。
+
+- 写好 `summary`（或函数的 docstring）和请求体模型：AI 靠它们判断接口做什么、参数怎么传。
+- 需要区分来源时看 `get_current_user` 的返回值：跨插件调用得到的是占位用户，`getattr(user, "is_internal_plugin_call", False)` 为 `True`（登录用户没有这个属性），`username` 为 `plugin:<调用方插件 ID>`。
+- 返回配置的接口不要带密码、令牌原文，返回「是否已设置」即可；保存时把「没有传密码」当作保留原值。
+- **目标地址变了，不能沿用已保存的密码 / 令牌。** 保存配置时，如果服务地址的 origin（协议 + 主机 + 端口）和原来不同，又没有重新填写凭证，应当拒绝或清空旧凭证。否则只要把地址改成别人的服务器，就能把保存的密码骗过去。「测试连接」这类接受临时地址的接口也一样。
+
 ### 6. 注意事项
 
 - **禁止相对导入** — 框架用 `spec_from_file_location` 加载入口模块，无包身份，`from .xxx import` 会报错。同目录模块用绝对导入 `from xxx import` 即可（前提是已将插件目录加入 `sys.path`）。
@@ -1200,7 +1262,7 @@ python devrt/server.py plugins/rename
 | FileProxy | 真实文件 I/O 沙箱（`devrt_data/{plugin_id}/`） |
 | 路由注册 | 插件的 FastAPI 路由正常挂载（没有登录层，`public=True` 不起作用） |
 | DriveProxy | 与宿主相同的权限映射；Mock Drive 支持分页 / 搜索 / 祖先链 / 移动 / 删除 / `ensure_dir` |
-| 宿主能力方法 | `api_version = 2`、完整 `capabilities`；网盘健康、配额、日志、任务、同步 / 监控规则、定时任务等返回 `devrt/mock_host.py` 的示例数据 |
+| 宿主能力方法 | `api_version = 3`、完整 `capabilities`；网盘健康、配额、日志、任务、同步 / 监控规则、定时任务、其他插件及其接口等返回 `devrt/mock_host.py` 的示例数据 |
 | 事件总线 | `context.events` 与宿主语义一致；启动时发 `on_startup`、退出时发 `on_shutdown`；`POST /devrt/events/{name}`（body 为 data）手动发事件；`trigger_sync` / `create_transfer` 约 1 秒后自动发 `after_sync` / `after_transfer` |
 | SSE 流式 | 支持 `StreamingResponse` |
 | iframe 协议 | 完整的 `host.init` / `plugin.toast` / `plugin.resize` / `plugin.close` |
