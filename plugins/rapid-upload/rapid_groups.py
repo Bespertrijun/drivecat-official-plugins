@@ -1368,9 +1368,29 @@ class GroupService:
         self._save_index()
         return self.public_group(gid)
 
-    def public_group(self, gid: str) -> Dict[str, Any]:
+    def _drive_map(self) -> Dict[int, Dict[str, Any]]:
+        list_drives = getattr(self.ctx, "list_drives", None)
+        if not callable(list_drives):
+            return {}
+        try:
+            drives = list_drives() or []
+        except Exception:  # noqa: BLE001 - 展示辅助信息不能阻断群列表
+            return {}
+        return {d["id"]: d for d in drives if isinstance(d, dict) and rc.is_int(d.get("id"))}
+
+    def public_group(self, gid: str, *, _drives: Optional[Dict[int, Dict[str, Any]]] = None) -> Dict[str, Any]:
         rec = self.groups[gid]
         cache = self.cache(gid)
+        raw_drive = rec.get("default_drive_id")
+        drive_id = raw_drive if rc.is_int(raw_drive) and raw_drive > 0 else None
+        drive_info = ((_drives if _drives is not None else self._drive_map()).get(drive_id)
+                      if drive_id is not None else None)
+        drive_name = str(drive_info.get("name") or "") if isinstance(drive_info, dict) else ""
+        drive_available = bool(
+            isinstance(drive_info, dict)
+            and str(drive_info.get("drive_type")) == "115"
+            and drive_info.get("is_active", True)
+        ) if drive_id is not None else False
         return {
             **self._read_stats(gid, rec, cache),
             "verify_error": rec.get("verify_error") or "",
@@ -1387,8 +1407,14 @@ class GroupService:
             "posts_ver": cache["posts_ver"],
             "remote_save_enabled": bool(rec.get("remote_save_enabled")),
             "auto_seed": bool(rec.get("auto_seed")),
+            "default_drive_id": drive_id,
+            "default_drive_name": drive_name,
+            "default_drive_available": drive_available,
+            "default_parent_id": str(rec.get("default_parent_id") or "0") if drive_id is not None else "0",
+            "default_target_label": str(rec.get("default_target_label") or "") if drive_id is not None else "",
             "joined_at": rec.get("joined_at"),
         }
 
     def list_groups(self) -> List[Dict[str, Any]]:
-        return [self.public_group(gid) for gid in sorted(self.groups)]
+        drives = self._drive_map()
+        return [self.public_group(gid, _drives=drives) for gid in sorted(self.groups)]

@@ -370,6 +370,167 @@ class AuthorNameIndexTests(GroupRouteTests):
         self.assertEqual(index["revision"], 2)
         self.assertNotIn("0" * 40, repr(index))                            # 索引不含 sha1
 
+class LocalSettingsDefaultDirTests(GroupRouteTests):
+    """群本机设置默认秒存目录：返回当前默认目录与网盘名称/可用状态，保存、落盘重读、保留、清除与非法网盘拦截。"""
+
+    async def test_default_dir_roundtrip_preserve_clear_and_unavailable(self):
+        from unittest import mock
+
+        self.svc.groups[self.gid].update(
+            group_id=self.gid,
+            member_secret="test-secret",
+            key_b64u=base64.urlsafe_b64encode(gc.new_group_key()).rstrip(b"=").decode(),
+        )
+        self.ctx._drives[2] = FakeDrive115(Cloud(), "B")
+        self.ctx._drives[3] = FakeDrive115(Cloud(), "Other")
+        self.ctx._types[3] = "alist"
+
+        async with self.client() as c:
+            # 初始未设置
+            g0 = (await c.get(f"{BASE}/groups/{self.gid}", headers=HEADERS)).json()
+            self.assertIsNone(g0["default_drive_id"])
+            self.assertEqual(g0["default_drive_name"], "")
+            self.assertIs(g0["default_drive_available"], False)
+            self.assertEqual(g0["default_parent_id"], "0")
+            self.assertEqual(g0["default_target_label"], "")
+
+            # 设置默认目录（含 19 位长字符串目录 ID）：返回网盘名、可用状态与目录标签，落盘重读后一致
+            long_pid = "1234567890123456789"
+            resp = await c.put(f"{BASE}/groups/{self.gid}/local-settings", headers=HEADERS, json={
+                "remote_save_enabled": True, "auto_seed": False,
+                "default_drive_id": 1, "default_parent_id": long_pid, "default_target_label": "/影视/电影",
+            })
+            self.assertEqual(resp.status_code, 200, resp.text)
+            g1 = resp.json()
+            self.assertEqual(g1["default_drive_id"], 1)
+            self.assertEqual(g1["default_drive_name"], "115-1")
+            self.assertIs(g1["default_drive_available"], True)
+            self.assertEqual(g1["default_parent_id"], long_pid)
+            self.assertEqual(g1["default_target_label"], "/影视/电影")
+            self.assertIs(g1["remote_save_enabled"], True)
+            self.assertIs(g1["auto_seed"], False)
+
+            # 从磁盘重读群索引：默认目录与 19 位目录 ID 保持完整
+            self.svc.groups = self.svc.gstore.load_index()
+            listed = (await c.get(f"{BASE}/groups", headers=HEADERS)).json()["groups"][0]
+            self.assertEqual(listed["default_drive_id"], 1)
+            self.assertEqual(listed["default_drive_name"], "115-1")
+            self.assertEqual(listed["default_parent_id"], long_pid)
+            self.assertEqual(listed["default_target_label"], "/影视/电影")
+
+            # POST /posts/{pid}/save 空请求体：实际使用已保存的默认网盘与目录
+            create_task = mock.AsyncMock(return_value={"id": "t-def", "total": 1})
+            with mock.patch.object(self.plugin.receiver, "create_group_task", create_task):
+                saved_post = await c.post(self.post_url("/save"), headers=HEADERS, json={})
+            self.assertEqual(saved_post.status_code, 200, saved_post.text)
+            self.assertEqual(create_task.await_args.kwargs["drive_id"], 1)
+            self.assertEqual(create_task.await_args.kwargs["parent_id"], long_pid)
+            self.assertEqual(create_task.await_args.kwargs["target_label"], "/影视/电影")
+
+            # 同网盘修改 parent_id 和 label
+            same_drive = await c.put(f"{BASE}/groups/{self.gid}/local-settings", headers=HEADERS,
+                                     json={"default_parent_id": "88", "default_target_label": "/Movies"})
+            self.assertEqual(same_drive.status_code, 200, same_drive.text)
+            self.assertEqual(same_drive.json()["default_drive_id"], 1)
+            self.assertEqual(same_drive.json()["default_parent_id"], "88")
+            self.assertEqual(same_drive.json()["default_target_label"], "/Movies")
+
+            # 只改开关时保留默认目录
+            resp = await c.put(f"{BASE}/groups/{self.gid}/local-settings", headers=HEADERS,
+                               json={"remote_save_enabled": False})
+            self.assertEqual(resp.status_code, 200, resp.text)
+            g2 = resp.json()
+            self.assertIs(g2["remote_save_enabled"], False)
+            self.assertEqual(g2["default_drive_id"], 1)
+            self.assertEqual(g2["default_parent_id"], "88")
+            self.assertEqual(g2["default_target_label"], "/Movies")
+
+            # 切换网盘且未传 parent_id 时重置到新网盘根目录
+            switched = await c.put(f"{BASE}/groups/{self.gid}/local-settings", headers=HEADERS,
+                                   json={"default_drive_id": 2})
+            self.assertEqual(switched.status_code, 200, switched.text)
+            self.assertEqual(switched.json()["default_drive_id"], 2)
+            self.assertEqual(switched.json()["default_drive_name"], "115-2")
+            self.assertEqual(switched.json()["default_parent_id"], "0")
+            self.assertEqual(switched.json()["default_target_label"], "")
+
+            # 非法/不存在/非 115 / 停用网盘、超长字段均拒绝且不破坏现有设置
+            bad = await c.put(f"{BASE}/groups/{self.gid}/local-settings", headers=HEADERS,
+                              json={"remote_save_enabled": True, "default_drive_id": 999, "default_parent_id": "1"})
+            self.assertEqual(bad.status_code, 404, bad.text)
+            self.assertIs(self.svc.groups[self.gid]["remote_save_enabled"], False)
+            self.assertEqual(self.svc.groups[self.gid]["default_drive_id"], 2)
+
+            bad_id = await c.put(f"{BASE}/groups/{self.gid}/local-settings", headers=HEADERS,
+                                 json={"default_drive_id": 0})
+            self.assertEqual(bad_id.status_code, 400, bad_id.text)
+            self.assertEqual(self.svc.groups[self.gid]["default_drive_id"], 2)
+
+            non_115 = await c.put(f"{BASE}/groups/{self.gid}/local-settings", headers=HEADERS,
+                                  json={"remote_save_enabled": True, "default_drive_id": 3})
+            self.assertEqual(non_115.status_code, 400, non_115.text)
+            self.assertIs(self.svc.groups[self.gid]["remote_save_enabled"], False)
+            self.assertEqual(self.svc.groups[self.gid]["default_drive_id"], 2)
+
+            too_long = await c.put(f"{BASE}/groups/{self.gid}/local-settings", headers=HEADERS,
+                                   json={"remote_save_enabled": True, "default_target_label": "a" * 1001})
+            self.assertEqual(too_long.status_code, 422, too_long.text)
+            self.assertIs(self.svc.groups[self.gid]["remote_save_enabled"], False)
+
+            # 停用网盘：写入拒绝；已保存网盘停用后 GET 报告 default_drive_available=False（保留网盘名）
+            orig_list = self.ctx.list_drives
+            with mock.patch.object(
+                self.ctx, "list_drives",
+                lambda: [{**d, "is_active": d["id"] != 2} for d in orig_list()],
+            ):
+                inactive_write = await c.put(f"{BASE}/groups/{self.gid}/local-settings", headers=HEADERS,
+                                             json={"default_drive_id": 2})
+                self.assertEqual(inactive_write.status_code, 400, inactive_write.text)
+                g_inactive = (await c.get(f"{BASE}/groups/{self.gid}", headers=HEADERS)).json()
+                self.assertEqual(g_inactive["default_drive_id"], 2)
+                self.assertEqual(g_inactive["default_drive_name"], "115-2")
+                self.assertIs(g_inactive["default_drive_available"], False)
+
+            # P1-03：宿主缺少 list_drives 或调用抛异常时 fail-closed 拒绝写入新默认网盘，且不改原设置
+            with mock.patch.object(self.ctx, "list_drives", None):
+                no_cap = await c.put(f"{BASE}/groups/{self.gid}/local-settings", headers=HEADERS,
+                                     json={"remote_save_enabled": True, "default_drive_id": 1})
+                self.assertEqual(no_cap.status_code, 501, no_cap.text)
+                self.assertIs(self.svc.groups[self.gid]["remote_save_enabled"], False)
+                self.assertEqual(self.svc.groups[self.gid]["default_drive_id"], 2)
+
+            with mock.patch.object(self.ctx, "list_drives", side_effect=RuntimeError("db down")):
+                broken = await c.put(f"{BASE}/groups/{self.gid}/local-settings", headers=HEADERS,
+                                     json={"remote_save_enabled": True, "default_drive_id": 1})
+                self.assertEqual(broken.status_code, 502, broken.text)
+                self.assertNotIn("db down", broken.text)
+                self.assertIs(self.svc.groups[self.gid]["remote_save_enabled"], False)
+                self.assertEqual(self.svc.groups[self.gid]["default_drive_id"], 2)
+
+            # 网盘被移除后：GET 报告 default_drive_available=False，且仍可切换开关或清除默认目录
+            self.ctx._drives.clear()
+            g_gone = (await c.get(f"{BASE}/groups/{self.gid}", headers=HEADERS)).json()
+            self.assertEqual(g_gone["default_drive_id"], 2)
+            self.assertEqual(g_gone["default_drive_name"], "")
+            self.assertIs(g_gone["default_drive_available"], False)
+
+            toggle = await c.put(f"{BASE}/groups/{self.gid}/local-settings", headers=HEADERS,
+                                 json={"auto_seed": True})
+            self.assertEqual(toggle.status_code, 200, toggle.text)
+            self.assertIs(toggle.json()["auto_seed"], True)
+
+            # 清除默认目录：同步重置 parent_id 与 target_label
+            cleared = await c.put(f"{BASE}/groups/{self.gid}/local-settings", headers=HEADERS,
+                                  json={"default_drive_id": None})
+            self.assertEqual(cleared.status_code, 200, cleared.text)
+            g3 = cleared.json()
+            self.assertIsNone(g3["default_drive_id"])
+            self.assertEqual(g3["default_drive_name"], "")
+            self.assertIs(g3["default_drive_available"], False)
+            self.assertEqual(g3["default_parent_id"], "0")
+            self.assertEqual(g3["default_target_label"], "")
+
+
 class BackupImportByteLimitTests(GroupRouteTests):
     """P2-02：导入接口按 UTF-8 字节数限制备份大小，多字节内容超过 2 MiB 直接 422。"""
 

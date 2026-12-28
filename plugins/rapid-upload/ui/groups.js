@@ -23,7 +23,8 @@
   var searchTimer = null
   var S = {
     groups: [], gid: null, view: 'posts', posts: [], keyword: '', hideSaved: false, author: '', onlineOnly: false,
-    authors: null, pickers: {}, claimPickers: {}, trees: {}, defaultPicker: null, alerts: null, info: null,
+    authors: null, pickers: {}, claimPickers: {}, trees: {}, defaultPicker: null, defaultPickerOpen: false,
+    localBusy: false, localSeq: 0, localOpByGid: Object.create(null), alerts: null, info: null,
     vseq: 0, pseq: 0, seriesSupported: false,
     dlgSeq: 0,   // P2-06：弹窗代次，dialog() / closeDialog() 每次递增
   }
@@ -118,6 +119,7 @@
   }
   function closeDialog() {
     S.dlgSeq++                     // P2-06：关闭即作废旧弹窗票据（含手动关闭）
+    if (S.trees && S.trees.picker && typeof S.trees.picker.destroy === 'function') S.trees.picker.destroy()
     var box = $('#g-dlg', root)
     if (!box) return
     box.innerHTML = ''
@@ -214,7 +216,18 @@
 
   function refreshQuiet() {          // 只刷新群列表（在线状态 / 资源数），不重画详情，避免冲掉正在填的表单
     if (!root.closest('.panel.active')) return
-    api('GET', '/groups').then(function (res) { S.groups = arr(res, 'groups'); renderList() })
+    var snapOps = Object.assign(Object.create(null), S.localOpByGid)
+    api('GET', '/groups').then(function (res) {
+      var prev = Object.create(null)
+      S.groups.forEach(function (x) { if (x && x.group_id) prev[x.group_id] = x })
+      S.groups = arr(res, 'groups').map(function (g) {
+        if (g && g.group_id && (S.localOpByGid[g.group_id] || 0) !== (snapOps[g.group_id] || 0) && prev[g.group_id]) {
+          return pickLocalPatch(g, prev[g.group_id], LOCAL_KEYS)
+        }
+        return g
+      })
+      renderList()
+    })
       .catch(function () {})
       .then(function () { timer = setTimeout(refreshQuiet, 20000) })
   }
@@ -225,6 +238,10 @@
     var dlgBox = $('#g-dlg', root)
     if (dlgBox && !dlgBox.classList.contains('hidden')) closeDialog()
     S.vseq++                           // P2-06：换群 / 换子页后，之前发出的请求回调一律作废
+    destroyDefaultPicker()
+    S.defaultPickerOpen = false
+    S.localBusy = false
+    S.localSeq++
     var g = cur()
     $('#g-detail', root).classList.toggle('hidden', !g)
     if (!g) return
@@ -327,6 +344,8 @@
   function renderPosts() {
     var box = $('#g-posts', root)
     if (!box) return
+    Object.keys(S.pickers).forEach(function (k) { if (S.pickers[k] && S.pickers[k].destroy) S.pickers[k].destroy() })
+    Object.keys(S.claimPickers).forEach(function (k) { if (S.claimPickers[k] && S.claimPickers[k].destroy) S.claimPickers[k].destroy() })
     S.pickers = {}
     S.claimPickers = {}
     var shown = S.posts.filter(match)
@@ -412,13 +431,54 @@
     }).catch(function () {})
   }
 
+  function hasDefaultTarget(g) {
+    return !!g && typeof g.default_drive_id === 'number' && isFinite(g.default_drive_id) && g.default_drive_id > 0
+  }
+
+  function defaultTargetText(g) {
+    if (!hasDefaultTarget(g)) return ''
+    var drive = g.default_drive_name ? String(g.default_drive_name) : ('网盘 #' + g.default_drive_id)
+    var pid = g.default_parent_id != null ? String(g.default_parent_id) : '0'
+    var raw = String(g.default_target_label || '').trim()
+    var trimmed = raw.replace(/^\/+/, '').replace(/\/+$/, '')
+    if (pid && pid !== '0' && !trimmed) return drive + ' 目录 #' + pid
+    var path = raw || '/'
+    if (path.charAt(0) !== '/') path = '/' + path
+    return drive + ' ' + path
+  }
+
+  function defaultSaveUi(g) {
+    if (!hasDefaultTarget(g)) {
+      return {
+        ok: false,
+        tip: '尚未在群设置里设置默认目录',
+        hint: '<div class="hint" style="margin-top:4px">尚未设置本群默认目录，请先在「群设置」中选择</div>',
+      }
+    }
+    var text = defaultTargetText(g)
+    if (g.default_drive_available === false) {
+      return {
+        ok: false,
+        tip: '默认目录所属网盘不可用，请到群设置重新选择',
+        hint: '<div class="msg warn" style="margin-top:4px">本群默认目录（' + esc(text) + '）所属网盘不可用，请到「群设置」重新选择</div>',
+      }
+    }
+    return {
+      ok: true,
+      tip: '存到 ' + text,
+      hint: '<div class="hint" style="margin-top:4px">本群默认目录：' + esc(text) + '</div>',
+    }
+  }
+
   function toggleSave(cardEl, pid) {
     var box = $('.g-save', cardEl)
     if (!box.classList.contains('hidden')) { box.classList.add('hidden'); return }
     box.classList.remove('hidden')
     if (!S.pickers[pid]) {
-      box.innerHTML = '<div class="g-pick"></div><div class="row end">' +
-        '<button class="btn" data-p="save-default">存到本群默认目录</button>' +
+      var def = defaultSaveUi(cur())
+      box.innerHTML = '<div class="g-pick"></div>' + def.hint +
+        '<div class="row end">' +
+        '<button class="btn" data-p="save-default" title="' + esc(def.tip) + '"' + (def.ok ? '' : ' disabled') + '>存到本群默认目录</button>' +
         '<button class="btn primary" data-p="save-go">秒存到选中目录</button></div>'
       S.pickers[pid] = RU.DirPicker($('.g-pick', box), {})
     }
@@ -447,11 +507,12 @@
     var t = ticket()
     var post = findPost(pid)
     var title = post ? '#' + post.seq + ' ' + ((post.card || {}).title || '（无标题）') : '资源详情'
+    var def = defaultSaveUi(cur())
     dialog(esc(title),
       '<div id="gd-info" class="hint">加载文件清单中…</div><div id="gd-tree" class="rf-tree"></div>' +
       '<div class="row"><label class="row"><input type="checkbox" id="gd-all" checked> 全选</label>' +
-      '<span class="hint" id="gd-count"></span></div><div id="gd-pick"></div>',
-      '<button class="btn" data-g="detail-save-default">存到本群默认目录</button>' +
+      '<span class="hint" id="gd-count"></span></div><div id="gd-pick"></div>' + def.hint,
+      '<button class="btn" data-g="detail-save-default" title="' + esc(def.tip) + '"' + (def.ok ? '' : ' disabled') + '>存到本群默认目录</button>' +
       '<button class="btn primary" data-g="detail-save">秒存勾选项到选中目录</button>')
     var dt = dlgTicket()             // P2-06：dialog() 已递增代次，票据必须在其后记录
     S.trees = { kind: 'detail', gid: t.gid, pid: pid, tree: null, picker: RU.DirPicker($('#gd-pick', root), {}) }
@@ -992,17 +1053,94 @@
     }).catch(function (err) { if (live(t)) RU.setMsg(box(), '加载群详情失败，暂不能保存：' + err.message, 'err') })
   }
 
+  function renderDefaultDir() {
+    var box = $('#gs-def-status', root)
+    if (!box) return
+    var g = cur()
+    var has = hasDefaultTarget(g)
+    var unavailable = has && g.default_drive_available === false
+    var html = ''
+    if (has) {
+      html += (unavailable ? '<span class="badge warn">网盘不可用</span>' : '<span class="badge ok">已设置</span>') +
+        '<span class="mono" id="gs-def-path" style="word-break:break-all">' + esc(defaultTargetText(g)) + '</span>' +
+        (unavailable ? '<span class="hint">该网盘已停用或已删除，请重新选择</span>' : '')
+      if (!S.defaultPickerOpen) {
+        html += '<button class="btn small" data-g="def-pick">' + (unavailable ? '重新选择' : '修改目录') + '</button>'
+      }
+      html += '<button class="btn small danger" data-g="def-clear">清除</button>'
+    } else {
+      var remoteEl = $('#gs-remote', root)
+      var remoteOn = remoteEl ? remoteEl.checked : !!(g && g.remote_save_enabled)
+      html += '<span class="badge' + (remoteOn ? ' warn' : '') + '">未设置</span>' +
+        '<span class="hint">' + (remoteOn
+          ? '已开启远程秒存，需设置默认目录后 Bot 的 /save 才能生效'
+          : '用于「存到本群默认目录」及 Bot 远程 /save') + '</span>'
+      if (!S.defaultPickerOpen) html += '<button class="btn small" data-g="def-pick">选择目录</button>'
+    }
+    box.innerHTML = html
+    var localBtn = $('[data-g="local"]', root)
+    if (localBtn) localBtn.textContent = S.defaultPickerOpen ? '保存本机设置及默认目录' : '保存本机设置'
+  }
+
+  function destroyDefaultPicker() {
+    if (S.defaultPicker && typeof S.defaultPicker.destroy === 'function') S.defaultPicker.destroy()
+    S.defaultPicker = null
+  }
+
+  function openDefaultPicker() {
+    if (S.localBusy) return
+    var wrap = $('#gs-picker-wrap', root)
+    var pickEl = $('#gs-picker', root)
+    if (!wrap || !pickEl) return
+    var g = cur()
+    var has = hasDefaultTarget(g)
+    destroyDefaultPicker()
+    S.defaultPickerOpen = true
+    wrap.classList.remove('hidden')
+    S.defaultPicker = RU.DirPicker(pickEl, {
+      label: '选择默认保存目录（点击进入子目录，当前所在目录即为目标）',
+      currentPrefix: '当前选中：',
+      initialDriveId: has ? g.default_drive_id : 0,
+      initialParentId: has ? g.default_parent_id : '0',
+      initialLabel: has ? g.default_target_label : '',
+      requireExplicitDrive: has,
+    })
+    RU.setMsg($('#gs-local-msg', root), '')
+    renderDefaultDir()
+    DriveCat.resize()
+  }
+
+  function closeDefaultPicker() {
+    destroyDefaultPicker()
+    S.defaultPickerOpen = false
+    var wrap = $('#gs-picker-wrap', root)
+    var pickEl = $('#gs-picker', root)
+    if (wrap) wrap.classList.add('hidden')
+    if (pickEl) pickEl.innerHTML = ''
+    renderDefaultDir()
+    DriveCat.resize()
+  }
+
   function renderSettings() {
     var t = ticket()
     var g = cur()
     var isOwner = owner()
+    destroyDefaultPicker()
+    S.defaultPickerOpen = false
+    S.localBusy = false
+    S.localSeq++
     var html = card('我的设置',
       field('我在群里的昵称（最多 ' + LIM.nick + ' 字）', '<div class="inline">' + input('gs-nick', g.nickname, ' maxlength="' + LIM.nick + '"') +
         '<button class="btn" data-g="nick">保存</button></div>') +
       check('gs-remote', '允许远程秒存（群主 Bot 收到你的 /save 后，存到本群默认目录）', g.remote_save_enabled) +
       check('gs-seed', '秒存完自动保种（帮群友接力应答 115 校验）', g.auto_seed) +
-      check('gs-setdef', '把下面选中的目录设为本群默认秒存目录（不勾选则保持原设置）', false) +
-      '<div id="gs-picker"></div><div class="row end"><button class="btn primary" data-g="local">保存本机设置</button></div>') +
+      '<label class="field">本群默认秒存目录</label>' +
+      '<div id="gs-def-status" class="row" style="margin-top:4px"></div>' +
+      '<div id="gs-picker-wrap" class="subpanel hidden"><div id="gs-picker"></div>' +
+      '<div class="row end"><button class="btn" data-g="def-cancel">取消</button>' +
+      '<button class="btn primary" data-g="def-save">设为默认目录</button></div></div>' +
+      '<div class="msg" id="gs-local-msg"></div>' +
+      '<div class="row end"><button class="btn primary" data-g="local">保存本机设置</button></div>') +
       card('绑定 TG / QQ', '<p class="hint">生成 8 位绑定码（10 分钟有效），私聊群主的 Bot 发送 <span class="mono">/bind 绑定码</span>。' +
         '绑定后在群里发 <span class="mono">/save 序号</span> 就会存到你的 115（需打开上面的「允许远程秒存」并设好默认目录）。</p>' +
         '<div class="row"><button class="btn" data-g="bind">生成绑定码</button><b class="mono" id="gs-bind"></b><span class="hint" id="gs-bind-exp"></span></div>')
@@ -1011,7 +1149,7 @@
       (isOwner ? '<button class="btn danger" data-g="dissolve">解散群</button><span class="hint">群主要退群请先转让群主</span>'
         : '<button class="btn danger" data-g="leave">退出群</button>') + '</div>')
     $('#g-body', root).innerHTML = html
-    S.defaultPicker = RU.DirPicker($('#gs-picker', root), {})
+    renderDefaultDir()
     if (isOwner) { loadInfo(t); loadBot(t) }
     DriveCat.resize()
   }
@@ -1075,19 +1213,119 @@
     })
   }
 
-  function saveLocal(btn) {
-    var body = { remote_save_enabled: on('gs-remote'), auto_seed: on('gs-seed') }
-    if (on('gs-setdef')) {
-      var t = S.defaultPicker && S.defaultPicker.get()
-      if (!t || !t.drive_id) { msg('请先选择默认网盘和目录', 'err'); return }
-      body.default_drive_id = t.drive_id
-      body.default_parent_id = t.parent_id
-      body.default_target_label = t.label || ''
+  var LOCAL_KEYS = ['remote_save_enabled', 'auto_seed', 'default_drive_id', 'default_drive_name',
+    'default_drive_available', 'default_parent_id', 'default_target_label']
+  var DIR_KEYS = ['default_drive_id', 'default_drive_name', 'default_drive_available',
+    'default_parent_id', 'default_target_label']
+
+  function pickLocalPatch(base, updated, keys) {
+    var out = Object.assign({}, base)
+    if (updated && typeof updated === 'object') {
+      keys.forEach(function (k) {
+        if (Object.prototype.hasOwnProperty.call(updated, k)) out[k] = updated[k]
+      })
     }
-    busy(btn, api('PUT', gp('/local-settings'), body)).then(function () {
-      DriveCat.toast('本机设置已保存', 'success')
-      return loadGroups()
-    }).catch(fail)
+    return out
+  }
+
+  function nextLocalOp(gid) {
+    var n = (S.localOpByGid[gid] || 0) + 1
+    S.localOpByGid[gid] = n
+    return n
+  }
+
+  function mergeGroupView(gid, patch) {
+    S.groups = S.groups.map(function (x) { return x.group_id === gid ? Object.assign({}, x, patch) : x })
+  }
+
+  function setLocalDisabled(flag) {
+    S.localBusy = !!flag
+    RU.$all('#gs-remote, #gs-seed, [data-g="local"], [data-g="def-pick"], [data-g="def-save"], [data-g="def-cancel"], [data-g="def-clear"]', root)
+      .forEach(function (el) { el.disabled = S.localBusy })
+    if (S.defaultPicker && typeof S.defaultPicker.setDisabled === 'function') S.defaultPicker.setDisabled(S.localBusy)
+  }
+
+  function saveLocal(includeDir) {
+    if (S.localBusy) return
+    var t = ticket()
+    var g = cur()
+    if (!g) return
+    var wantDir = !!(includeDir || S.defaultPickerOpen)
+    var body = { remote_save_enabled: on('gs-remote'), auto_seed: on('gs-seed') }
+    var picked = null
+    if (wantDir) {
+      picked = S.defaultPicker && S.defaultPicker.get()
+      if (!picked || !picked.drive_id) {
+        RU.setMsg($('#gs-local-msg', root), '请先选择可用的 115 网盘和目录', 'err')
+        return
+      }
+      if (picked.state === 'loading') {
+        RU.setMsg($('#gs-local-msg', root), '目录正在加载中，请稍候再保存', 'warn')
+        return
+      }
+      if (!picked.ready) {
+        RU.setMsg($('#gs-local-msg', root), '当前目录无法访问（可能已被删除），请重新选择目录', 'err')
+        return
+      }
+      body.default_drive_id = picked.drive_id
+      body.default_parent_id = picked.parent_id
+      body.default_target_label = picked.label || ''
+    }
+    var seq = ++S.localSeq
+    var opSeq = nextLocalOp(t.gid)
+    RU.setMsg($('#gs-local-msg', root), '')
+    setLocalDisabled(true)
+    api('PUT', gp('/local-settings', t.gid), body).then(function (updated) {
+      if (opSeq !== S.localOpByGid[t.gid]) return
+      var base = Object.assign({}, body)
+      if (picked && picked.drive_name) base.default_drive_name = picked.drive_name
+      if (wantDir) base.default_drive_available = true
+      var validUpd = updated && typeof updated === 'object' && (!updated.group_id || updated.group_id === t.gid) ? updated : null
+      mergeGroupView(t.gid, pickLocalPatch(base, validUpd, LOCAL_KEYS))
+      if (!live(t) || seq !== S.localSeq) return
+      setLocalDisabled(false)
+      if (wantDir) closeDefaultPicker()
+      else renderDefaultDir()
+      var dirText = wantDir ? defaultTargetText(cur()) : ''
+      var okText = dirText ? '本机设置已保存，当前默认目录：' + dirText : '本机设置已保存'
+      RU.setMsg($('#gs-local-msg', root), okText, 'ok')
+      DriveCat.toast(dirText ? '默认目录已保存：' + dirText : '本机设置已保存', 'success')
+      DriveCat.resize()
+    }).catch(function (err) {
+      if (!live(t) || seq !== S.localSeq) return
+      setLocalDisabled(false)
+      RU.setMsg($('#gs-local-msg', root), err.message, 'err')
+      fail(err)
+    })
+  }
+
+  function clearDefaultDir() {
+    if (S.localBusy) return
+    var t = ticket()
+    var seq = ++S.localSeq
+    var opSeq = nextLocalOp(t.gid)
+    var body = { default_drive_id: null, default_parent_id: '0', default_target_label: '' }
+    RU.setMsg($('#gs-local-msg', root), '')
+    setLocalDisabled(true)
+    api('PUT', gp('/local-settings', t.gid), body).then(function (updated) {
+      if (opSeq !== S.localOpByGid[t.gid]) return
+      var base = { default_drive_id: null, default_drive_name: '', default_drive_available: false,
+        default_parent_id: '0', default_target_label: '' }
+      var validUpd = updated && typeof updated === 'object' && (!updated.group_id || updated.group_id === t.gid) ? updated : null
+      mergeGroupView(t.gid, pickLocalPatch(base, validUpd, DIR_KEYS))
+      if (!live(t) || seq !== S.localSeq) return
+      setLocalDisabled(false)
+      if (S.defaultPickerOpen) closeDefaultPicker()
+      else renderDefaultDir()
+      RU.setMsg($('#gs-local-msg', root), '已清除本群默认秒存目录', 'ok')
+      DriveCat.toast('已清除本群默认秒存目录', 'success')
+      DriveCat.resize()
+    }).catch(function (err) {
+      if (!live(t) || seq !== S.localSeq) return
+      setLocalDisabled(false)
+      RU.setMsg($('#gs-local-msg', root), err.message, 'err')
+      fail(err)
+    })
   }
 
   // P0-02：只提交与 GET /groups/{gid} 加载基线相比真正改动的字段；基线未就绪绝不提交
@@ -1256,7 +1494,11 @@
     if (act === 'join') return joinGroup(btn)
     if (act === 'sync') return fetchPosts(true)
     if (act === 'invite') return createInvite(btn)
-    if (act === 'local') return saveLocal(btn)
+    if (act === 'local') return saveLocal(false)
+    if (act === 'def-pick') return openDefaultPicker()
+    if (act === 'def-cancel') { if (!S.localBusy) closeDefaultPicker(); return }
+    if (act === 'def-save') return saveLocal(true)
+    if (act === 'def-clear') return clearDefaultDir()
     if (act === 'policy') return savePolicy(btn)
     if (act === 'bot') return saveBot(btn)
     if (act === 'dlg-close') return closeDialog()
@@ -1378,6 +1620,7 @@
     if (id === 'gp-hide') { S.hideSaved = e.target.checked; renderPosts() }
     else if (id === 'gp-author') { S.author = e.target.value; fetchPosts(false) }
     else if (id === 'gp-online') { S.onlineOnly = e.target.checked; fetchPosts(false) }
+    else if (id === 'gs-remote') renderDefaultDir()
     else if (id === 'gd-all' && S.trees.kind === 'detail' && S.trees.tree) S.trees.tree.setAll(e.target.checked)
   }
 

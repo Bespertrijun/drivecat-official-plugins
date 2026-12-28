@@ -17,7 +17,7 @@ from typing import Any, Dict, List, Optional
 
 import rapid_crypto as rc
 import rapid_group_crypto as gc
-from rapid_common import UserError
+from rapid_common import UserError, require_115_drive
 from rapid_group_relay import GroupRelayClient, RelayError, describe_group_error
 from rapid_group_store import export_backup as _export_backup, import_backup as _import_backup
 from rapid_netguard import RelayAddressError, normalize_relay_url
@@ -466,20 +466,42 @@ class GroupManager:
 
     def set_local(self, gid: str, **opts: Any) -> Dict[str, Any]:
         rec = self._rec(gid, statuses=None)
+        updates: Dict[str, Any] = {}
         for key in LOCAL_BOOL:
             if opts.get(key) is not None:
-                rec[key] = bool(opts[key])
+                updates[key] = bool(opts[key])
+        cleared_default = False
         if "default_drive_id" in opts:
             drive_id = opts["default_drive_id"]
-            if drive_id is not None and not rc.is_int(drive_id):
-                raise UserError("默认网盘不合法")
-            rec["default_drive_id"] = drive_id
-        for key in ("default_parent_id", "default_target_label"):
-            if opts.get(key) is not None:
-                value = str(opts[key])
-                if len(value) > 1000:
-                    raise UserError("默认目录信息过长")
-                rec[key] = value
+            if drive_id is None:
+                cleared_default = True
+                updates["default_drive_id"] = None
+                updates["default_parent_id"] = "0"
+                updates["default_target_label"] = ""
+            else:
+                if not rc.is_int(drive_id) or drive_id < 1:
+                    raise UserError("默认网盘不合法")
+                if not callable(getattr(self.svc.ctx, "list_drives", None)):
+                    raise UserError("当前宿主不支持读取网盘列表，无法设置默认目录", 501)
+                try:
+                    require_115_drive(self.svc.ctx, drive_id)
+                except UserError:
+                    raise
+                except Exception as exc:  # noqa: BLE001 - 无法确认网盘状态时拒绝写入
+                    self.log.warning(f"[RapidUpload] 读取网盘列表校验默认网盘失败: {type(exc).__name__}")
+                    raise UserError("无法读取网盘列表以校验目标网盘，请稍后重试", 502) from None
+                updates["default_drive_id"] = drive_id
+                if drive_id != rec.get("default_drive_id"):
+                    updates["default_parent_id"] = "0"
+                    updates["default_target_label"] = ""
+        if not cleared_default:
+            for key in ("default_parent_id", "default_target_label"):
+                if opts.get(key) is not None:
+                    value = str(opts[key])
+                    if len(value) > 1000:
+                        raise UserError("默认目录信息过长")
+                    updates[key] = (value or "0") if key == "default_parent_id" else value
+        rec.update(updates)
         self.svc._save_index()
         return self.svc.public_group(gid)
 

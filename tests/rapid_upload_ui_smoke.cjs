@@ -87,6 +87,25 @@ function route (method, path, body) {
     Object.assign(state.groups[0], { unread_count: 0, has_update: false, last_read_ver: 9 })
     return state.groups[0]
   }
+  if (path === '/groups/gA1/local-settings' && method === 'PUT') {
+    const g = state.groups[0]
+    if ('remote_save_enabled' in body) g.remote_save_enabled = !!body.remote_save_enabled
+    if ('auto_seed' in body) g.auto_seed = !!body.auto_seed
+    if ('default_drive_id' in body) {
+      if (body.default_drive_id == null) {
+        Object.assign(g, { default_drive_id: null, default_drive_name: '', default_drive_available: false,
+          default_parent_id: '0', default_target_label: '' })
+      } else {
+        const names = { 2: '我的115', 3: '备用115' }
+        g.default_drive_id = body.default_drive_id
+        g.default_drive_name = names[body.default_drive_id] || ''
+        g.default_drive_available = body.default_drive_id in names
+        g.default_parent_id = body.default_parent_id || '0'
+        g.default_target_label = body.default_target_label || ''
+      }
+    }
+    return g
+  }
   const pl = path.match(/^\/groups\/gA1\/posts(\?.*)?$/)
   if (pl && method === 'GET') {
     const qs = new URLSearchParams((pl[1] || '').slice(1))
@@ -189,7 +208,12 @@ function route (method, path, body) {
     return { ...state.shares[0], title: body.title || 'Show 等 2 项', password: body.password, skipped: [{ path: 'Show/x.mkv', reason: '缺少 SHA1' }] }
   }
   if (path === '/codes/export') return { text: '115://movie.mkv|3000|' + 'A'.repeat(40), count: 1, total_size: 3000, skipped: [] }
-  if (path === '/drives') return { drives: [{ id: 2, name: '我的115', is_active: true }] }
+  if (path === '/drives') return { drives: [{ id: 2, name: '我的115', is_active: true }, { id: 3, name: '备用115', is_active: true }] }
+  if (path.startsWith('/drives/3/browse')) {
+    const parent = new URL('http://x' + path).searchParams.get('parent_id')
+    const dirs = { '0': ['70', '影视'], '70': ['1234567890123456789', '电影'], '1234567890123456789': ['80', '新片'] }
+    return { items: dirs[parent] ? [{ id: dirs[parent][0], name: dirs[parent][1], is_dir: true, size: 0 }] : [] }
+  }
   if (path.startsWith('/drives/2/browse')) {
     const parent = new URL('http://x' + path).searchParams.get('parent_id')
     return { items: parent === '0' ? [{ id: '50', name: 'Inbox', is_dir: true, size: 0 }] : [] }
@@ -705,6 +729,246 @@ async function open (page) {
   await click('[data-g=policy]')                                  // 无改动：不发 PATCH
   await new Promise(r => setTimeout(r, 300))
   assert.equal(state.patches.length, 1)
+  // 群设置 → 本群默认秒存目录：默认收起选择器并明确展示当前状态；支持多网盘 19 位长目录 ID；
+  // 选择目录保存后自动收起并展示已保存路径；修改目录时直接进入原已保存路径；帖子卡片/详情联动默认目录禁用态；
+  // 保存期间锁定表单；关闭重开选择器旧回调不污染；过期失败请求不弹 Toast；原网盘失效时强制显式重选；XSS & 375px 安全
+  assert.match(await text('#gs-def-status'), /未设置/)
+  assert.equal(await evaluate(`document.querySelector('#gs-picker-wrap').classList.contains('hidden')`), true)
+  // P2-05：未设置默认目录时，帖子卡片与详情弹窗里的「存到本群默认目录」禁用
+  await click('#g-views [data-view=posts]')
+  await until(postCount(2), 'posts check unset default save btn')
+  await click('[data-post="p1"] [data-p=save]')
+  await until(`document.querySelector('[data-post="p1"] [data-p=save-default]')`, 'post save panel unset')
+  assert.equal(await evaluate(`document.querySelector('[data-post="p1"] [data-p=save-default]').disabled`), true)
+  await click('[data-post="p1"] [data-p=detail]')
+  await until(`document.querySelector('#g-dlg [data-g=detail-save-default]')`, 'detail unset default btn')
+  assert.equal(await evaluate(`document.querySelector('#g-dlg [data-g=detail-save-default]').disabled`), true)
+  await click('#g-dlg [data-g=dlg-close]')
+  await dlgClosed('detail unset close')
+  await click('#g-views [data-view=settings]')
+  await until(`document.querySelector('#gs-def-status') && document.querySelector('[data-g=policy]') && !document.querySelector('[data-g=policy]').disabled`, 'back to settings')
+
+  // 在第二个网盘选择多级目录（19 位长目录 ID）并点「设为默认目录」
+  const waitGsDir = name => until(`document.querySelector('#gs-picker .entry .name')?.textContent === ${JSON.stringify(name)}`, 'gs dir ' + name)
+  await click('[data-g=def-pick]')
+  await waitGsDir('Inbox')
+  await setSelect('#gs-picker .dp-drive', '3')
+  await waitGsDir('影视')
+  await click('#gs-picker .entry')
+  await waitGsDir('电影')
+  await click('#gs-picker .entry')
+  await waitGsDir('新片')
+  assert.match(await text('#gs-picker .dp-current'), /当前选中：备用115 \/影视\/电影/)
+  await click('[data-g=def-save]')
+  await until(`document.querySelector('#gs-picker-wrap').classList.contains('hidden') && document.querySelector('#gs-def-path')`, 'default dir saved and collapsed')
+  assert.equal(await text('#gs-def-path'), '备用115 /影视/电影')
+  assert.match(await text('#gs-def-status'), /已设置/)
+  assert.match(await text('#gs-local-msg'), /本机设置已保存，当前默认目录：备用115 \/影视\/电影/)
+  assert.deepEqual(lastCall('PUT', '/groups/gA1/local-settings').body, {
+    remote_save_enabled: false, auto_seed: false, default_drive_id: 3, default_parent_id: '1234567890123456789', default_target_label: '/影视/电影',
+  })
+
+  // 切到资源页：帖子卡片与详情弹窗里「存到本群默认目录」变为可用并显示已存路径；再切回群设置仍保持收起与路径展示
+  await click('#g-views [data-view=posts]')
+  await until(postCount(2), 'back to posts after default dir')
+  await click('[data-post="p1"] [data-p=save]')
+  await until(`document.querySelector('[data-post="p1"] [data-p=save-default]')`, 'post save panel enabled')
+  assert.equal(await evaluate(`document.querySelector('[data-post="p1"] [data-p=save-default]').disabled`), false)
+  assert.match(await text('[data-post="p1"] .g-save'), /本群默认目录：备用115 \/影视\/电影/)
+  await click('#g-views [data-view=settings]')
+  await until(`document.querySelector('#gs-def-path') && document.querySelector('[data-g=policy]') && !document.querySelector('[data-g=policy]').disabled`, 'settings reopened with saved default dir')
+  assert.equal(await text('#gs-def-path'), '备用115 /影视/电影')
+  assert.equal(await evaluate(`document.querySelector('#gs-picker-wrap').classList.contains('hidden')`), true)
+
+  // P2-04：点「修改目录」直接恢复到「备用115 /影视/电影」并列出其下级目录「新片」，点「根目录」可返回根目录
+  await click('[data-g=def-pick]')
+  await waitGsDir('新片')
+  assert.equal(await text('#gs-picker .dp-current'), '当前选中：备用115 /影视/电影')
+  await click('#gs-picker .entry')
+  await until(`document.querySelector('#gs-picker .dp-current').textContent === '当前选中：备用115 /影视/电影/新片'`, 'enter child of restored default')
+  await click('#gs-picker .crumb[data-i="0"]')
+  await waitGsDir('影视')
+  // 展开选择器时点底部的「保存本机设置」：同样会把当前选中根目录一并保存并收起选择器
+  await click('[data-g=local]')
+  await until(`document.querySelector('#gs-picker-wrap').classList.contains('hidden') && document.querySelector('#gs-def-path').textContent === '备用115 /'`, 'save via local btn while picker open')
+  assert.deepEqual(lastCall('PUT', '/groups/gA1/local-settings').body, {
+    remote_save_enabled: false, auto_seed: false, default_drive_id: 3, default_parent_id: '0', default_target_label: '/',
+  })
+
+  // P1-02：保存请求进行期间锁定所有本机设置控件（含复选框、修改/清除/保存按钮），完成后解锁且不覆盖默认目录
+  await setCheck('#gs-remote', true)
+  {
+    const release = hold('PUT', '/groups/gA1/local-settings')
+    const mark = calls.length
+    await click('[data-g=local]')
+    await waitFor(() => calls.slice(mark).some(c => c.method === 'PUT' && c.path === '/groups/gA1/local-settings'), 'local put sent')
+    assert.deepEqual(await evaluate(`[
+      document.querySelector('#gs-remote').disabled,
+      document.querySelector('#gs-seed').disabled,
+      document.querySelector('[data-g=local]').disabled,
+      document.querySelector('[data-g=def-pick]').disabled,
+      document.querySelector('[data-g=def-clear]').disabled,
+    ]`), [true, true, true, true, true])
+    release()
+    await until(`document.querySelector('#gs-local-msg').textContent === '本机设置已保存' && !document.querySelector('#gs-remote').disabled`, 'toggle remote done and unlocked')
+    assert.deepEqual(lastCall('PUT', '/groups/gA1/local-settings').body, { remote_save_enabled: true, auto_seed: false })
+    assert.equal(await text('#gs-def-path'), '备用115 /')
+  }
+
+  // P1-01：打开选择器在子目录 /browse 尚未返回时点取消并立刻重开，旧实例晚到响应不能覆盖新实例的 .dp-current 或目录列表
+  {
+    await click('[data-g=def-pick]')
+    await waitGsDir('影视')
+    const release = hold('GET', '/drives/3/browse?parent_id=70')
+    const mark = calls.length
+    await click('#gs-picker .entry')
+    await waitFor(() => calls.slice(mark).some(c => c.method === 'GET' && c.path === '/drives/3/browse?parent_id=70'), 'picker browse 70 held')
+    await click('[data-g=def-cancel]')
+    await until(`document.querySelector('#gs-picker-wrap').classList.contains('hidden')`, 'picker cancelled while loading')
+    await click('[data-g=def-pick]')
+    await waitGsDir('影视')
+    assert.equal(await text('#gs-picker .dp-current'), '当前选中：备用115 /')
+    release()
+    await new Promise(r => setTimeout(r, 250))
+    assert.equal(await text('#gs-picker .dp-current'), '当前选中：备用115 /')
+    assert.equal(await text('#gs-picker .entry .name'), '影视')
+    await click('[data-g=def-cancel]')
+    await until(`document.querySelector('#gs-picker-wrap').classList.contains('hidden')`, 'picker cancelled after race')
+  }
+
+  // P2-01：保存请求尚未返回时切换子页，旧请求失败不得弹出全局错误 Toast
+  {
+    const release = hold('PUT', '/groups/gA1/local-settings')
+    const mark = calls.length
+    const msgMark = await evaluate(`window.__msgs.length`)
+    await click('[data-g=local]')
+    await waitFor(() => calls.slice(mark).some(c => c.method === 'PUT' && c.path === '/groups/gA1/local-settings'), 'stale put held')
+    await click('#g-views [data-view=posts]')
+    await until(postCount(2), 'switched away before stale error')
+    release({ status: 500, body: { detail: '旧错误-STALE' } })
+    await new Promise(r => setTimeout(r, 300))
+    assert.equal(await evaluate(`window.__msgs.slice(${msgMark}).some(m => JSON.stringify(m).includes('旧错误-STALE'))`), false)
+  }
+
+  // P1-R01：同群先后发出 A（保存目录）、B（清除目录），B 先返回、A 后返回时，A 不得把群缓存覆写回旧目录
+  {
+    await click('#g-views [data-view=settings]')
+    await until(`document.querySelector('#gs-def-path')`, 'settings for P1-R01')
+    const releaseA = hold('PUT', '/groups/gA1/local-settings')
+    const markA = calls.length
+    await click('[data-g=def-pick]')
+    await waitGsDir('影视')
+    await click('[data-g=def-save]')
+    await waitFor(() => calls.slice(markA).some(c => c.method === 'PUT' && c.path === '/groups/gA1/local-settings'), 'P1-R01 req A held')
+    // 切走再切回，触发新操作 B（清除目录）并让 B 先返回
+    await click('#g-views [data-view=posts]')
+    await until(postCount(2), 'P1-R01 switch away')
+    await click('#g-views [data-view=settings]')
+    await until(`document.querySelector('[data-g=def-clear]')`, 'P1-R01 back to settings')
+    await click('[data-g=def-clear]')
+    await until(`document.querySelector('#gs-local-msg').textContent.includes('已清除')`, 'P1-R01 req B cleared')
+    // 放行旧请求 A（返回旧目录）：不能覆盖 B 的清除结果
+    releaseA({ status: 200, body: { group_id: 'gA1', default_drive_id: 3, default_drive_name: '备用115',
+      default_drive_available: true, default_parent_id: '0', default_target_label: '/' } })
+    await new Promise(r => setTimeout(r, 250))
+    await click('#g-views [data-view=posts]')
+    await until(postCount(2), 'P1-R01 check posts after stale A')
+    await click('#g-views [data-view=settings]')
+    await until(`document.querySelector('#gs-def-status')`, 'P1-R01 check settings after stale A')
+    assert.match(await text('#gs-def-status'), /未设置/)
+  }
+
+  // P1-R02：目录加载中或浏览失败（目录已删除）时，禁止提交保存默认目录
+  {
+    const releaseLoad = hold('GET', '/drives/2/browse?parent_id=0')
+    const markL = calls.length
+    await click('[data-g=def-pick]')
+    await waitFor(() => calls.slice(markL).some(c => c.method === 'GET' && c.path === '/drives/2/browse?parent_id=0'), 'P1-R02 browse held')
+    const putBefore = calls.filter(c => c.method === 'PUT' && c.path === '/groups/gA1/local-settings').length
+    await click('[data-g=def-save]')
+    await until(`document.querySelector('#gs-local-msg').textContent.includes('正在加载')`, 'P1-R02 block while loading')
+    assert.equal(calls.filter(c => c.method === 'PUT' && c.path === '/groups/gA1/local-settings').length, putBefore)
+    releaseLoad({ status: 502, body: { detail: '目录不存在' } })
+    await until(`document.querySelector('#gs-picker .dp-msg').textContent.includes('目录不存在')`, 'P1-R02 browse failed')
+    await click('[data-g=def-save]')
+    await until(`document.querySelector('#gs-local-msg').textContent.includes('无法访问')`, 'P1-R02 block on browse error')
+    assert.equal(calls.filter(c => c.method === 'PUT' && c.path === '/groups/gA1/local-settings').length, putBefore)
+    await click('[data-g=def-cancel]')
+    await until(`document.querySelector('#gs-picker-wrap').classList.contains('hidden')`, 'P1-R02 cancel')
+  }
+
+  // P2-R01：旧记录有非零 parent_id 但缺 target_label 时，展示「目录 #ID」且修改时仍按原 parent_id 恢复、不落盘假路径
+  {
+    state.groups[0].default_drive_id = 3
+    state.groups[0].default_drive_name = '备用115'
+    state.groups[0].default_drive_available = true
+    state.groups[0].default_parent_id = '1234567890123456789'
+    state.groups[0].default_target_label = ''
+    await click('[data-g=reload]')
+    await until(`document.querySelector('#gs-def-path')`, 'P2-R01 reload')
+    assert.equal(await text('#gs-def-path'), '备用115 目录 #1234567890123456789')
+    await click('[data-g=def-pick]')
+    await waitGsDir('新片')
+    await click('[data-g=def-save]')
+    await until(`document.querySelector('#gs-picker-wrap').classList.contains('hidden')`, 'P2-R01 saved')
+    assert.equal(lastCall('PUT', '/groups/gA1/local-settings').body.default_parent_id, '1234567890123456789')
+    assert.equal(lastCall('PUT', '/groups/gA1/local-settings').body.default_target_label, '')
+  }
+
+  // P2-02 & 原网盘不可用：帖子入口禁用默认保存并告警；群设置展示「网盘不可用」；点重新选择时不自动选首个网盘
+  state.groups[0].default_drive_id = 99
+  state.groups[0].default_drive_name = '已删115'
+  state.groups[0].default_drive_available = false
+  state.groups[0].default_target_label = '/旧目录'
+  await click('#g-views [data-view=posts]')
+  await until(postCount(2), 'posts before unavailable reload')
+  {
+    const markU = calls.length
+    await click('[data-g=reload]')
+    await waitFor(() => calls.slice(markU).some(c => c.method === 'GET' && c.path === '/groups/gA1/posts'), 'unavailable reload posts')
+    await until(postCount(2), 'reloaded with unavailable drive')
+  }
+  await click('[data-post="p1"] [data-p=save]')
+  await until(`document.querySelector('[data-post="p1"] [data-p=save-default]')`, 'post save unavailable')
+  assert.equal(await evaluate(`document.querySelector('[data-post="p1"] [data-p=save-default]').disabled`), true)
+  assert.match(await text('[data-post="p1"] .g-save'), /网盘不可用/)
+  await click('#g-views [data-view=settings]')
+  await until(`document.querySelector('#gs-def-status') && document.querySelector('#gs-def-status').textContent.includes('网盘不可用')`, 'settings unavailable drive')
+  await click('[data-g=def-pick]')
+  await until(`document.querySelector('#gs-picker .dp-msg').textContent.includes('原网盘不可用')`, 'explicit drive prompt')
+  assert.equal(await evaluate(`document.querySelector('#gs-picker .dp-drive').value`), '')
+  const putBeforeMissing = calls.filter(c => c.method === 'PUT' && c.path === '/groups/gA1/local-settings').length
+  await click('[data-g=def-save]')
+  await until(`document.querySelector('#gs-local-msg').textContent.includes('请先选择可用的 115 网盘')`, 'reject unset drive')
+  assert.equal(calls.filter(c => c.method === 'PUT' && c.path === '/groups/gA1/local-settings').length, putBeforeMissing)
+  await setSelect('#gs-picker .dp-drive', '2')
+  await waitGsDir('Inbox')
+  await click('[data-g=def-cancel]')
+  await until(`document.querySelector('#gs-picker-wrap').classList.contains('hidden')`, 'cancel unavailable picker')
+
+  // 清除默认目录：状态回到未设置，并提示已开启远程秒存需设置默认目录
+  await click('[data-g=def-clear]')
+  await until(`document.querySelector('#gs-local-msg').textContent.includes('已清除')`, 'default dir cleared')
+  assert.deepEqual(lastCall('PUT', '/groups/gA1/local-settings').body, {
+    default_drive_id: null, default_parent_id: '0', default_target_label: '',
+  })
+  assert.match(await text('#gs-def-status'), /未设置/)
+  assert.match(await text('#gs-def-status'), /已开启远程秒存/)
+  // XSS 与移动端不溢出：网盘名 / 目录含恶意 HTML 纯文本渲染；375px 宽度下群设置不溢出
+  state.groups[0].default_drive_id = 2
+  state.groups[0].default_drive_name = '盘 ' + XSS
+  state.groups[0].default_drive_available = true
+  state.groups[0].default_target_label = '/目录/' + XSS
+  await click('[data-g=reload]')
+  await until(`document.querySelector('#gs-def-path') && document.querySelector('#gs-bot-alert')`, 'settings with xss dir')
+  assert.match(await text('#gs-def-path'), /盘 <img src=x.*\/目录\/<img src=x/)
+  await noImg()
+  await command('Emulation.setDeviceMetricsOverride', { width: 375, height: 812, deviceScaleFactor: 1, mobile: true })
+  assert.equal(await evaluate('document.documentElement.scrollWidth <= window.innerWidth'), true)
+  await command('Emulation.setDeviceMetricsOverride', { width: 800, height: 900, deviceScaleFactor: 1, mobile: false })
+  await click('[data-g=def-clear]')
+  await until(`document.querySelector('#gs-local-msg').textContent.includes('已清除')`, 'cleanup xss dir')
+
   // Bot 卡片：alert / bindings 纯文本，地址脱敏 *** 原样展示
   await until(`document.querySelector('#gs-bot-alert')`, 'bot alert')
   assert.match(await text('#gs-bot-alert'), /同一个 Token 已配置了其他 API 反代 <img src=x/)

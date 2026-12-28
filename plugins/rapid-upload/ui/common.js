@@ -233,57 +233,95 @@
 
   function DirPicker(container, opts) {
     opts = opts || {}
+    var dirLabel = opts.label || (opts.files ? '选择要导出的文件或目录' : '保存到目录（点击进入子目录，当前所在目录即为目标）')
+    var currentPrefix = opts.currentPrefix || '将保存到：'
+    var token = (Number(container.__dpGen) || 0) + 1
+    container.__dpGen = token
+    var alive = true
+    var disabled = false
+    function active() { return alive && container.__dpGen === token }
+
     container.innerHTML =
       '<label class="field">目标网盘</label><select class="dp-drive"></select>' +
-      '<label class="field">' + (opts.files ? '选择要导出的文件或目录' : '保存到目录（点击进入子目录，当前所在目录即为目标）') + '</label>' +
+      '<label class="field">' + esc(dirLabel) + '</label>' +
       '<div class="picker"><div class="crumbs dp-crumbs"></div><div class="dirlist dp-list"></div></div>' +
       (opts.files ? '' : '<div class="hint dp-current" style="margin-top:6px"></div>') +
       '<div class="msg dp-msg"></div>'
     var driveSel = $('.dp-drive', container)
     var crumbs = $('.dp-crumbs', container)
     var list = $('.dp-list', container)
+    var currentEl = $('.dp-current', container)
     var msg = $('.dp-msg', container)
     var stack = [{ id: '0', name: '根目录' }]
     var entries = []
     var checked = dict()
+    var loadSeq = 0
+    var state = 'loading' // loading | ready | error | need_drive
 
-    function render() {
-      var current = $('.dp-current', container)
-      if (current) current.textContent = '将保存到：' + (driveSel.selectedOptions[0] ? driveSel.selectedOptions[0].textContent : '') + ' /' + stack.slice(1).map(function (c) { return c.name }).join('/')
+    function displayPath() {
+      return '/' + stack.slice(1).map(function (c) { return c.name }).join('/')
+    }
+
+    function pathLabel() {
+      if (stack.length === 2 && stack[1].synthetic) return ''
+      var segs = stack.slice(1).filter(function (c) { return !c.synthetic }).map(function (c) { return c.name })
+      return segs.length ? '/' + segs.join('/') : '/'
+    }
+
+    function render(emptyText) {
+      if (!active()) return
+      var driveId = Number(driveSel.value) || 0
+      if (currentEl) {
+        currentEl.textContent = driveId && driveSel.selectedOptions[0]
+          ? currentPrefix + driveSel.selectedOptions[0].textContent + ' ' + displayPath()
+          : ''
+      }
       crumbs.innerHTML = stack.map(function (c, i) {
         return (i ? '<span class="crumb-sep">/</span>' : '') + '<span class="crumb" data-i="' + i + '">' + esc(c.name) + '</span>'
       }).join('')
       if (!entries.length) {
-        list.innerHTML = '<div class="empty">' + (opts.files ? '空目录' : '没有子目录') + '</div>'
-        return
+        list.innerHTML = '<div class="empty">' + esc(emptyText || (opts.files ? '空目录' : '没有子目录')) + '</div>'
+      } else {
+        list.innerHTML = entries.map(function (e, i) {
+          var box = opts.files ? '<input type="checkbox" data-pick="' + i + '"' + (checked[e.id] ? ' checked' : '') + (disabled ? ' disabled' : '') + '>' : ''
+          return '<div class="entry" data-i="' + i + '">' + box + '<span>' + (e.is_dir ? '📁' : '📄') + '</span>' +
+            '<span class="name">' + esc(e.name) + '</span>' +
+            (e.is_dir ? '' : '<span class="hint">' + fmtSize(e.size) + '</span>') + '</div>'
+        }).join('')
       }
-      list.innerHTML = entries.map(function (e, i) {
-        var box = opts.files ? '<input type="checkbox" data-pick="' + i + '"' + (checked[e.id] ? ' checked' : '') + '>' : ''
-        return '<div class="entry" data-i="' + i + '">' + box + '<span>' + (e.is_dir ? '📁' : '📄') + '</span>' +
-          '<span class="name">' + esc(e.name) + '</span>' +
-          (e.is_dir ? '' : '<span class="hint">' + fmtSize(e.size) + '</span>') + '</div>'
-      }).join('')
+      if (window.DriveCat && typeof DriveCat.resize === 'function') DriveCat.resize()
     }
 
     function load() {
+      if (!active()) return Promise.resolve()
+      var seq = ++loadSeq
       var driveId = Number(driveSel.value)
       checked = dict()
-      if (!driveId) { entries = []; render(); return Promise.resolve() }
+      if (!driveId) {
+        state = 'need_drive'
+        entries = []
+        render(opts.requireExplicitDrive ? '请先选择目标网盘' : '')
+        return Promise.resolve()
+      }
+      state = 'loading'
+      if (currentEl) currentEl.textContent = ''
       list.innerHTML = '<div class="empty">加载中…</div>'
       setMsg(msg, '')
       var cur = stack[stack.length - 1]
       return api('GET', '/drives/' + driveId + '/browse?parent_id=' + encodeURIComponent(cur.id) + (opts.files ? '&files=true' : ''))
-        .then(function (res) { entries = res.items || []; render() })
-        .catch(function (err) { entries = []; render(); setMsg(msg, err.message, 'err') })
+        .then(function (res) { if (!active() || seq !== loadSeq) return; state = 'ready'; entries = res.items || []; render() })
+        .catch(function (err) { if (!active() || seq !== loadSeq) return; state = 'error'; entries = []; render('目录加载失败'); setMsg(msg, err.message, 'err') })
     }
 
     crumbs.addEventListener('click', function (e) {
+      if (!active() || disabled) return
       var i = e.target.getAttribute && e.target.getAttribute('data-i')
       if (i == null) return
       stack = stack.slice(0, Number(i) + 1)
       load()
     })
     list.addEventListener('click', function (e) {
+      if (!active() || disabled) return
       if (e.target.hasAttribute && e.target.hasAttribute('data-pick')) {
         var item = entries[Number(e.target.getAttribute('data-pick'))]
         checked[item.id] = e.target.checked
@@ -294,24 +332,61 @@
       var entry = entries[Number(row.getAttribute('data-i'))]
       if (entry && entry.is_dir) { stack.push({ id: entry.id, name: entry.name }); load() }
     })
-    driveSel.addEventListener('change', function () { stack = [{ id: '0', name: '根目录' }]; load() })
+    driveSel.addEventListener('change', function () {
+      if (!active() || disabled) return
+      stack = [{ id: '0', name: '根目录' }]
+      load()
+    })
 
     var ready = api('GET', '/drives').then(function (res) {
+      if (!active()) return
       var drives = (res.drives || []).filter(function (d) { return d.is_active })
       driveSel.innerHTML = drives.length
         ? drives.map(function (d) { return '<option value="' + d.id + '">' + esc(d.name) + '</option>' }).join('')
         : '<option value="">没有可用的 115 网盘</option>'
+      var initDrive = Number(opts.initialDriveId) || 0
+      if (initDrive > 0) {
+        if (drives.some(function (d) { return Number(d.id) === initDrive })) {
+          driveSel.value = String(initDrive)
+          var initPid = opts.initialParentId != null ? String(opts.initialParentId) : '0'
+          var initLbl = String(opts.initialLabel || '').trim().replace(/^\/+/, '').replace(/\/+$/, '')
+          if (initPid && initPid !== '0') {
+            stack = [{ id: '0', name: '根目录' }, { id: initPid, name: initLbl || ('目录 #' + initPid), synthetic: !initLbl }]
+          }
+        } else if (opts.requireExplicitDrive) {
+          state = 'need_drive'
+          if (drives.length) driveSel.insertAdjacentHTML('afterbegin', '<option value="" selected disabled>请选择网盘</option>')
+          entries = []
+          render(drives.length ? '请先选择目标网盘' : '没有可用的 115 网盘')
+          setMsg(msg, '原网盘不可用，请重新选择目标网盘', 'warn')
+          return
+        }
+      }
       return load()
-    }).catch(function (err) { setMsg(msg, err.message, 'err') })
+    }).catch(function (err) { if (active()) { state = 'error'; setMsg(msg, err.message, 'err') } })
 
     return {
       ready: ready,
+      destroy: function () {
+        alive = false
+        loadSeq++
+        if (container.__dpGen === token) container.__dpGen = token + 1
+      },
+      setDisabled: function (flag) {
+        disabled = !!flag
+        driveSel.disabled = disabled
+        $all('input[data-pick]', list).forEach(function (cb) { cb.disabled = disabled })
+      },
       get: function () {
         var cur = stack[stack.length - 1]
+        var driveId = Number(driveSel.value) || 0
         return {
-          drive_id: Number(driveSel.value) || 0,
+          drive_id: driveId,
+          drive_name: driveId && driveSel.selectedOptions[0] ? driveSel.selectedOptions[0].textContent : '',
           parent_id: cur.id,
-          label: '/' + stack.slice(1).map(function (c) { return c.name }).join('/'),
+          label: pathLabel(),
+          state: state,
+          ready: state === 'ready' && driveId > 0,
         }
       },
       picked: function () {

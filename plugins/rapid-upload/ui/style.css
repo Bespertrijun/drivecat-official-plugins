@@ -123,6 +123,12 @@ input:focus, select:focus, textarea:focus { outline: none; border-color: var(--d
 .tree details[open] > summary .caret { transform: rotate(90deg); }
 
 /* ── Dir picker ── */
+.subpanel {
+  border: 1px solid var(--dc-border); border-radius: 8px; padding: 10px 12px; margin-top: 8px;
+  background: var(--dc-bg-card);
+}
+[data-theme=dark] .subpanel { background: var(--dc-bg-surface); }
+.subpanel > :first-child, .subpanel label.field:first-child { margin-top: 0; }
 .picker { border: 1px solid var(--dc-border); border-radius: 8px; margin-top: 6px; background: var(--dc-bg-card); }
 [data-theme=dark] .picker { background: var(--dc-bg-surface); }
 .crumbs { padding: 6px 10px; border-bottom: 1px solid var(--dc-border); font-size: 13px; display: flex; flex-wrap: wrap; gap: 2px; }
