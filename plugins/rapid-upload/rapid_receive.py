@@ -113,6 +113,8 @@ class ReceiveService:
         self.log = logger
         # 群组服务（rapid_groups.GroupService），由 main.py 在其启动后注入；为 None 时群来源任务直接报错
         self.groups: Any = None
+        # 任意接收任务到达终态（含 done / failed / auth_expired / cancelled / interrupted）后的同步回调
+        self.task_listeners: List[Callable[[Dict[str, Any], List[Dict[str, Any]]], None]] = []
         self.tasks: Dict[str, Dict[str, Any]] = {}
         self._items: Dict[str, Dict[str, Any]] = {}      # task_id → {"items": [...], "empty_dirs": [...]}
         self._dirty: set = set()
@@ -692,12 +694,17 @@ class ReceiveService:
             task["finished_at"] = int(time.time())
             task.pop("cancel_requested", None)
             self._touch(task, now=True)
+            items = (self._items.get(task["id"]) or {}).get("items") or []
             if task.get("kind") == "group" and self.groups is not None:
-                data = self._items.get(task["id"]) or {}
                 try:
-                    self.groups.record_saved(task, data.get("items") or [])
+                    self.groups.record_saved(task, items)
                 except Exception as exc:  # noqa: BLE001 - 台账写失败不能影响任务终态
                     self.log.warning(f"[RapidUpload] 写入群组已存台账失败: {type(exc).__name__}: {exc}")
+            for listener in list(self.task_listeners):
+                try:
+                    listener(task, items)
+                except Exception as exc:  # noqa: BLE001 - 外部回调失败不能影响任务终态
+                    self.log.warning(f"[RapidUpload] 接收任务完成回调失败: {type(exc).__name__}: {exc}")
 
     async def _build_engine(self, task: Dict[str, Any], data: Dict[str, Any]) -> "_Engine":
         target = task["target"]

@@ -152,3 +152,25 @@ input:focus, select:focus, textarea:focus { outline: none; border-color: var(--d
   .grid2 { grid-template-columns: 1fr; }
   .itemlist .it { flex-direction: column; gap: 0; }
 }
+
+/* ── Dashboard Widget (compact quick receive) ── */
+body.widget-mode { padding: 10px 12px; }
+.widget-app { max-width: none; }
+.w-form textarea { min-height: 50px; padding: 6px 9px; font-size: 13px; }
+.w-pwd-row { margin-top: 6px; }
+.w-bar { display: flex; align-items: center; gap: 8px; margin-top: 8px; flex-wrap: wrap; }
+.w-target { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.w-target.warn { color: var(--dc-warning); }
+.w-drive { width: auto; max-width: 170px; padding: 3px 8px; font-size: 12.5px; }
+.w-tasks { margin-top: 8px; display: flex; flex-direction: column; gap: 6px; }
+.w-task {
+  background: var(--dc-bg-elevated); border: 1px solid var(--dc-border); border-radius: 8px;
+  padding: 7px 10px;
+}
+.w-task-head { display: flex; align-items: center; gap: 6px; }
+.w-task-title {
+  flex: 1; min-width: 0; font-size: 13px; font-weight: 500;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.w-task-meta { font-size: 12px; color: var(--dc-text-tertiary); margin-top: 2px; }
+.w-task .bar { height: 4px; margin-top: 5px; }

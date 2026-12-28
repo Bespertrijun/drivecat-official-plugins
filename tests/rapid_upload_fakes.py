@@ -296,11 +296,13 @@ MANIFEST = json.loads((PLUGIN_DIR / "manifest.json").read_text(encoding="utf-8")
 
 class FakeContext:
     def __init__(self, plugin_id: str, data_dir: Path, drives: Dict[int, Any],
-                 drive_types: Optional[Dict[int, str]] = None, permission_map=None):
+                 drive_types: Optional[Dict[str, str]] = None, permission_map=None,
+                 capabilities=None):
         from fastapi import FastAPI
 
         self.plugin_id = plugin_id
         self.permissions = list(MANIFEST["permissions"])
+        self.capabilities = frozenset(capabilities) if capabilities is not None else frozenset()
         self.logger = logging.getLogger(f"test.rapid.{plugin_id}")
         self.hooks = None
         self.app = FastAPI()
@@ -309,15 +311,18 @@ class FakeContext:
         self._types = drive_types or {}
         self._permission_map = permission_map
         self.routers: List[str] = []
+        self.public_routers: List[str] = []
         self.registered: List[Any] = []
 
     def get_fs(self):
         return stubs.FileProxy(self._data_dir / self.plugin_id, True, True)
 
-    def register_router(self, router, prefix="", tags=None):
+    def register_router(self, router, prefix="", tags=None, public: bool = False):
         self.registered.append(router)
         self.app.include_router(router, prefix=f"/api/plugins/{self.plugin_id}{prefix}", tags=tags)
         self.routers.append(prefix)
+        if public:
+            self.public_routers.append(prefix)
 
     def list_drives(self):
         return [{"id": i, "name": f"115-{i}", "drive_type": self._types.get(i, "115"), "is_active": True}

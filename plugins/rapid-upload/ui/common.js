@@ -301,15 +301,40 @@
       driveSel.innerHTML = drives.length
         ? drives.map(function (d) { return '<option value="' + d.id + '">' + esc(d.name) + '</option>' }).join('')
         : '<option value="">没有可用的 115 网盘</option>'
+      var init = opts.initial
+      if (init && init.drive_id && drives.some(function (d) { return d.id === Number(init.drive_id) })) {
+        driveSel.value = String(init.drive_id)
+        if (init.parent_id && String(init.parent_id) !== '0') {
+          var parts = String(init.label || '').split('/').filter(Boolean)
+          var leaf = parts.length ? parts[parts.length - 1] : String(init.parent_id)
+          stack = [{ id: '0', name: '根目录' }, { id: String(init.parent_id), name: leaf }]
+        }
+      }
       return load()
     }).catch(function (err) { setMsg(msg, err.message, 'err') })
 
     return {
       ready: ready,
+      setTarget: function (driveId, parentId, label) {
+        if (!driveId) return
+        var exists = Array.prototype.some.call(driveSel.options, function (o) { return Number(o.value) === Number(driveId) })
+        if (!exists) return
+        driveSel.value = String(driveId)
+        if (parentId && String(parentId) !== '0') {
+          var parts = String(label || '').split('/').filter(Boolean)
+          var leaf = parts.length ? parts[parts.length - 1] : String(parentId)
+          stack = [{ id: '0', name: '根目录' }, { id: String(parentId), name: leaf }]
+        } else {
+          stack = [{ id: '0', name: '根目录' }]
+        }
+        load()
+      },
       get: function () {
         var cur = stack[stack.length - 1]
+        var driveName = driveSel.selectedOptions[0] ? driveSel.selectedOptions[0].textContent : ''
         return {
           drive_id: Number(driveSel.value) || 0,
+          drive_name: driveName,
           parent_id: cur.id,
           label: '/' + stack.slice(1).map(function (c) { return c.name }).join('/'),
         }
@@ -533,7 +558,10 @@
         allBox.checked = t.allSelected()
       })
       allBox.onchange = function () { tree.setAll(allBox.checked) }
-      if (!opts.fixedTarget && !picker) picker = DirPicker($('.rf-target', container))
+      if (!opts.fixedTarget && !picker) {
+        var initTarget = typeof opts.getDefaultTarget === 'function' ? opts.getDefaultTarget() : null
+        picker = DirPicker($('.rf-target', container), initTarget ? { initial: initTarget } : {})
+      }
     }
 
     function start() {

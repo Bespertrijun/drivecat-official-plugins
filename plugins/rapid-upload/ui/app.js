@@ -9,7 +9,11 @@
   var started = false
   var tasks = null
   var exportPicker = null
+  var defaultDirPicker = null
   var shareTimer = null
+  var currentSettings = {}
+  var driveNames = {}
+  var pendingDefaultDir = { drive_id: 0, parent_id: '0', label: '' }
 
   var STATE = {
     active: ['分享中', 'ok'], paused: ['已暂停', 'warn'], expired: ['已失效', 'err'],
@@ -143,6 +147,32 @@
   var FIELDS = {
     relay_url: '#set-relay', provider_max_pending: '#set-pending', min_range_bytes: '#set-minrange',
     item_ranges_per_hour: '#set-ranges', receiver_concurrency: '#set-conc', receiver_interval_ms: '#set-interval',
+    default_tab: '#set-default-tab',
+  }
+
+  function renderDefaultDirDisplay() {
+    var el = $('#set-default-dir-display')
+    if (!el) return
+    if (pendingDefaultDir.drive_id > 0) {
+      var dname = driveNames[pendingDefaultDir.drive_id] || ('网盘 #' + pendingDefaultDir.drive_id)
+      el.value = dname + ' ' + (pendingDefaultDir.label || '/')
+    } else {
+      el.value = ''
+    }
+  }
+
+  function applySettingsToForm(s) {
+    currentSettings = s || {}
+    Object.keys(FIELDS).forEach(function (k) {
+      if (currentSettings[k] !== undefined && $(FIELDS[k])) $(FIELDS[k]).value = currentSettings[k]
+    })
+    pendingDefaultDir = {
+      drive_id: Number(currentSettings.default_receive_drive_id) || 0,
+      parent_id: String(currentSettings.default_receive_parent_id || '0'),
+      label: String(currentSettings.default_receive_target_label || ''),
+    }
+    renderDefaultDirDisplay()
+    applyTokenState(currentSettings)
   }
 
   function applyTokenState(s) {
@@ -164,34 +194,160 @@
     $('#gn-wh-url').value = wh.url || ''
   }
 
+  function applyInbox(cfg) {
+    var tg = (cfg && cfg.telegram) || {}
+    var wh = (cfg && cfg.webhook) || {}
+    $('#in-tg-en').checked = !!tg.enabled
+    $('#in-tg-token').value = ''
+    $('#in-tg-token').placeholder = tg.token_set ? '已设置（留空表示不修改）' : '123456:ABC…'
+    $('#in-tg-api').value = tg.api_base || ''
+    $('#in-tg-users').value = (tg.allowed_users || []).join(', ')
+    $('#in-tg-reply').checked = tg.reply_result !== false
+    var stEl = $('#in-tg-status')
+    if (tg.alert) {
+      RU.setMsg(stEl, '告警：' + tg.alert, 'err')
+    } else if (tg.error) {
+      RU.setMsg(stEl, '异常：' + tg.error, 'warn')
+    } else if (tg.enabled && tg.running) {
+      RU.setMsg(stEl, '运行中' + (tg.bot_username ? '（@' + tg.bot_username + '）' : ''), 'ok')
+    } else if (tg.enabled) {
+      RU.setMsg(stEl, '已启用，等待连接 Telegram…', 'warn')
+    } else {
+      RU.setMsg(stEl, '')
+    }
+
+    var unavail = $('#in-wh-unavail')
+    if (wh.public_available === false && wh.public_error) {
+      unavail.textContent = wh.public_error
+      unavail.classList.remove('hidden')
+    } else {
+      unavail.classList.add('hidden')
+    }
+    $('#in-wh-en').checked = !!wh.enabled
+    var ep = wh.endpoint_path || ''
+    var origin = (location.origin && location.origin !== 'null') ? location.origin : ''
+    $('#in-wh-endpoint').value = ep ? (origin + ep) : ''
+    $('#in-wh-token-state').textContent = wh.token_set
+      ? ('已生成密钥（前缀 ' + (wh.token_prefix || 'dcr_***') + '…）')
+      : '尚未生成密钥'
+    $('#in-wh-notify-tg').checked = !!wh.notify_telegram
+    $('#in-wh-notify-url').value = wh.notify_url || ''
+  }
+
   function loadSettings() {
     return Promise.all([
-      RU.api('GET', '/settings').then(function (res) {
-        Object.keys(FIELDS).forEach(function (k) { $(FIELDS[k]).value = res.settings[k] })
-        applyTokenState(res.settings)
-      }),
+      RU.api('GET', '/drives').then(function (res) {
+        driveNames = {}
+        ;(res.drives || []).forEach(function (d) { driveNames[d.id] = d.name })
+      }).catch(function () {}),
+      RU.api('GET', '/settings').then(function (res) { applySettingsToForm(res.settings) }),
       RU.api('GET', '/group-notify').then(applyNotify).catch(function () {}),
-    ]).catch(function (err) { RU.setMsg($('#set-msg'), err.message, 'err') })
+      RU.api('GET', '/inbox').then(applyInbox).catch(function () {}),
+    ]).then(renderDefaultDirDisplay).catch(function (err) { RU.setMsg($('#set-msg'), err.message, 'err') })
   }
+
+  $('#set-default-dir-toggle').addEventListener('click', function () {
+    var box = $('#set-default-dir-box')
+    var open = box.classList.contains('hidden')
+    box.classList.toggle('hidden', !open)
+    if (open && !defaultDirPicker) {
+      defaultDirPicker = RU.DirPicker($('#set-default-dir-picker'), pendingDefaultDir.drive_id ? { initial: pendingDefaultDir } : {})
+    } else if (open && defaultDirPicker && pendingDefaultDir.drive_id) {
+      defaultDirPicker.setTarget(pendingDefaultDir.drive_id, pendingDefaultDir.parent_id, pendingDefaultDir.label)
+    }
+  })
+
+  $('#set-default-dir-apply').addEventListener('click', function () {
+    if (!defaultDirPicker) return
+    var picked = defaultDirPicker.get()
+    if (!picked.drive_id) { RU.setMsg($('#set-msg'), '请先选择可用的 115 网盘', 'err'); return }
+    pendingDefaultDir = { drive_id: picked.drive_id, parent_id: picked.parent_id, label: picked.label || '/' }
+    renderDefaultDirDisplay()
+    $('#set-default-dir-box').classList.add('hidden')
+    RU.setMsg($('#set-msg'), '已选中默认目录，请点下方「保存设置」生效', 'warn')
+  })
+
+  $('#set-default-dir-clear').addEventListener('click', function () {
+    pendingDefaultDir = { drive_id: 0, parent_id: '0', label: '' }
+    renderDefaultDirDisplay()
+    $('#set-default-dir-box').classList.add('hidden')
+  })
 
   $('#set-save').addEventListener('click', function () {
     var body = {}
     Object.keys(FIELDS).forEach(function (k) {
       var v = $(FIELDS[k]).value
-      body[k] = k === 'relay_url' ? v.trim() : Number(v)
+      body[k] = (k === 'relay_url' || k === 'default_tab') ? v.trim() : Number(v)
     })
+    body.default_receive_drive_id = pendingDefaultDir.drive_id
+    body.default_receive_parent_id = pendingDefaultDir.parent_id
+    body.default_receive_target_label = pendingDefaultDir.label
     var tok = $('#set-group-token').value.trim()
     if (tok) body.group_create_token = tok
     if ($('#set-group-token-clear').checked) body.group_create_token_clear = true
     RU.api('PUT', '/settings', body)
       .then(function (res) {
-        $('#set-relay').value = res.settings.relay_url
-        applyTokenState(res.settings)
+        applySettingsToForm(res.settings)
         // P0-05：默认 Relay 变化时通知群组页清空建群口令并刷新表单记录的 Relay origin
         if (window.RUGroups && typeof RUGroups.relayChanged === 'function') RUGroups.relayChanged(res.settings.relay_url)
         RU.setMsg($('#set-msg'), '设置已保存', 'ok')
       })
       .catch(function (err) { RU.setMsg($('#set-msg'), err.message, 'err') })
+  })
+
+  $('#in-wh-copy-url').addEventListener('click', function () {
+    var v = $('#in-wh-endpoint').value
+    if (v) RU.copyText(v)
+  })
+
+  $('#in-wh-copy-token').addEventListener('click', function () {
+    var v = $('#in-wh-new-token').value
+    if (v) RU.copyText(v)
+  })
+
+  $('#in-wh-rotate').addEventListener('click', function () {
+    if ($('#in-wh-token-state').textContent.indexOf('已生成') >= 0
+      && !window.confirm('重置后旧密钥立即失效，外部调用方需要同步更换。确定生成新密钥？')) return
+    RU.api('POST', '/inbox/webhook-token', {})
+      .then(function (res) {
+        $('#in-wh-new-token').value = res.token || ''
+        $('#in-wh-new-token-box').classList.remove('hidden')
+        if (res.config) applyInbox(res.config)
+        RU.setMsg($('#in-msg'), '已生成新密钥，请立即复制保存（刷新页面后不再显示明文）', 'ok')
+      })
+      .catch(function (err) { RU.setMsg($('#in-msg'), err.message, 'err') })
+  })
+
+  $('#in-save').addEventListener('click', function () {
+    var body = {
+      telegram: {
+        enabled: $('#in-tg-en').checked,
+        token: $('#in-tg-token').value.trim(),
+        api_base: $('#in-tg-api').value.trim(),
+        allowed_users: $('#in-tg-users').value.trim(),
+        reply_result: $('#in-tg-reply').checked,
+      },
+      webhook: {
+        enabled: $('#in-wh-en').checked,
+        notify_telegram: $('#in-wh-notify-tg').checked,
+        notify_url: $('#in-wh-notify-url').value.trim(),
+      },
+    }
+    RU.api('PUT', '/inbox', body)
+      .then(function (res) {
+        applyInbox(res)
+        RU.setMsg($('#in-msg'), '个人外部接收设置已保存', 'ok')
+      })
+      .catch(function (err) { RU.setMsg($('#in-msg'), err.message, 'err') })
+  })
+
+  $('#in-test').addEventListener('click', function () {
+    RU.setMsg($('#in-msg'), '正在发送测试…')
+    RU.api('POST', '/inbox/test', {})
+      .then(function (res) {
+        RU.setMsg($('#in-msg'), '测试成功（' + ((res && res.channels) || []).join('、') + '）', 'ok')
+      })
+      .catch(function (err) { RU.setMsg($('#in-msg'), err.message, 'err') })
   })
 
   $('#gn-save').addEventListener('click', function () {
@@ -247,17 +403,48 @@
 
   // ── 初始化 ──
 
-  DriveCat.onInit(function () {
+  DriveCat.onInit(function (ctx) {
     if (started) return
     started = true
-    RU.ReceiveForm($('#receive-form'), { onTask: onTask })
+    if (ctx && ctx.position === 'dashboard.widget') {
+      document.body.classList.add('widget-mode')
+      var full = $('#full-view')
+      var wv = $('#widget-view')
+      if (full) full.classList.add('hidden')
+      if (wv) {
+        wv.classList.remove('hidden')
+        if (window.RUWidget) window.RUWidget.mount(wv)
+      }
+      return
+    }
+    function getDefaultTarget() {
+      var did = Number(currentSettings.default_receive_drive_id) || 0
+      if (!did) return null
+      return {
+        drive_id: did,
+        parent_id: String(currentSettings.default_receive_parent_id || '0'),
+        label: String(currentSettings.default_receive_target_label || ''),
+      }
+    }
+    RU.ReceiveForm($('#receive-form'), { onTask: onTask, getDefaultTarget: getDefaultTarget })
     RU.ReceiveForm($('#codes-import'), {
       label: '粘贴分享码（每行一条）', rows: 6, placeholder: '115://名称|大小|SHA1[|preid]',
+      getDefaultTarget: getDefaultTarget,
       onTask: function (task) { onTask(task); DriveCat.toast('已开始导入，可在「接收秒传」查看进度', 'success') },
     })
     tasks = RU.TaskList($('#task-list'))
     // 群组 Tab（ui/groups.js）：从群秒存建任务后刷新「接收秒传」的任务列表
     if (window.RUGroups) RUGroups.init($('#groups-root'), { onTask: onTask })
-    loadShares()
+    RU.api('GET', '/settings')
+      .then(function (res) {
+        applySettingsToForm(res.settings)
+        var tab = res.settings && res.settings.default_tab
+        if (tab && tab !== 'shares' && $('#panel-' + tab)) {
+          showTab(tab)
+        } else {
+          loadShares()
+        }
+      })
+      .catch(function () { loadShares() })
   })
 })()

@@ -26,12 +26,14 @@ class ManifestTests(unittest.TestCase):
         self.assertEqual(MANIFEST["permissions"], ["drive.config.list", "drive.list", "drive.upload",
                                                    "drive.download", "fs.read", "fs.write"])
         self.assertEqual(MANIFEST["ui"]["entry"], "ui/index.html")
-        hooks = {h["entry"]: h for h in MANIFEST["ui"]["hooks"]}
+        hooks = {h.get("entry") or h["position"]: h for h in MANIFEST["ui"]["hooks"]}
         self.assertEqual(hooks["ui/share.html"]["match"], {"drive_type": "115", "multi": True})
         self.assertEqual(hooks["ui/share.html"]["label"], "创建 115 秒传分享")
         self.assertEqual(hooks["ui/import.html"]["match"], {"drive_type": "115", "is_dir": True})
         self.assertEqual(hooks["ui/import.html"]["label"], "115 秒传导入到此目录")
-        for entry in ("ui/index.html", "ui/share.html", "ui/import.html"):
+        self.assertEqual(hooks["dashboard.widget"]["label"], "115 秒传快速接收")
+        self.assertEqual(hooks["dashboard.widget"]["match"], {"card": "quick_receive"})
+        for entry in ("ui/index.html", "ui/share.html", "ui/import.html", "ui/widget.js"):
             self.assertTrue((ROOT / "plugins/rapid-upload" / entry).is_file(), entry)
 
 
@@ -74,8 +76,9 @@ class RouteAuthTests(unittest.IsolatedAsyncioTestCase):
         paths = {r.path for r in router.routes}
         for path in ("/status", "/settings", "/settings/test-relay", "/drives", "/drives/{drive_id}/browse",
                      "/shares", "/shares/{share_id}/pause", "/shares/{share_id}/resume", "/shares/{share_id}",
-                     "/receive/preview", "/receive/tasks", "/receive/tasks/{task_id}",
-                     "/receive/tasks/{task_id}/retry", "/receive/tasks/{task_id}/cancel", "/codes/export"):
+                     "/receive/preview", "/receive/tasks", "/receive/quick", "/receive/tasks/{task_id}",
+                     "/receive/tasks/{task_id}/retry", "/receive/tasks/{task_id}/cancel", "/codes/export",
+                     "/inbox", "/inbox/webhook-token", "/inbox/test"):
             self.assertIn(path, paths)
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=self.ctx.app), base_url="http://h") as c:
             for method, path in [("GET", "/status"), ("GET", "/shares"), ("GET", "/settings"),
@@ -99,14 +102,28 @@ class RouteAuthTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(self.plugin.store.read("settings.json", {})["min_range_bytes"], 8192)
             for body in ({"relay_url": "ftp://x"}, {"relay_url": "https://x/path"},
                          {"receiver_concurrency": 0}, {"provider_max_pending": "20"},
-                         {"receiver_interval_ms": True}):
+                         {"receiver_interval_ms": True}, {"default_tab": "invalid"},
+                         {"default_receive_drive_id": -1}, {"default_receive_drive_id": True}):
                 resp = await c.put(base, json=body, headers=headers)
                 self.assertEqual(resp.status_code, 400, body)
+            resp = await c.put(base, json={
+                "default_tab": "receive",
+                "default_receive_drive_id": 1,
+                "default_receive_parent_id": "42",
+                "default_receive_target_label": "/最近接收",
+            }, headers=headers)
+            self.assertEqual(resp.status_code, 200)
             settings = (await c.get(base, headers=headers)).json()["settings"]
             self.assertEqual(set(settings), {"relay_url", "provider_max_pending", "min_range_bytes",
                                              "item_ranges_per_hour", "receiver_concurrency",
                                              "receiver_interval_ms", "group_create_token",
-                                             "group_create_token_set"})
+                                             "group_create_token_set", "default_tab",
+                                             "default_receive_drive_id", "default_receive_parent_id",
+                                             "default_receive_target_label"})
+            self.assertEqual(settings["default_tab"], "receive")
+            self.assertEqual(settings["default_receive_drive_id"], 1)
+            self.assertEqual(settings["default_receive_parent_id"], "42")
+            self.assertEqual(settings["default_receive_target_label"], "/最近接收")
             # 建群口令只回显「是否已设置」，绝不回显明文
             self.assertEqual(settings["group_create_token"], "")
             self.assertIs(settings["group_create_token_set"], False)
