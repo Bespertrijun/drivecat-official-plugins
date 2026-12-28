@@ -1011,7 +1011,9 @@
       (isOwner ? '<button class="btn danger" data-g="dissolve">解散群</button><span class="hint">群主要退群请先转让群主</span>'
         : '<button class="btn danger" data-g="leave">退出群</button>') + '</div>')
     $('#g-body', root).innerHTML = html
-    S.defaultPicker = RU.DirPicker($('#gs-picker', root), {})
+    S.defaultPicker = RU.DirPicker($('#gs-picker', root), {
+      defaultTarget: { drive_id: g.default_drive_id, parent_id: g.default_parent_id, label: g.default_target_label },
+    })
     if (isOwner) { loadInfo(t); loadBot(t) }
     DriveCat.resize()
   }

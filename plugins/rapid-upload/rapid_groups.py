@@ -1387,6 +1387,9 @@ class GroupService:
             "posts_ver": cache["posts_ver"],
             "remote_save_enabled": bool(rec.get("remote_save_enabled")),
             "auto_seed": bool(rec.get("auto_seed")),
+            "default_drive_id": rec.get("default_drive_id"),
+            "default_parent_id": rec.get("default_parent_id", "0"),
+            "default_target_label": rec.get("default_target_label", ""),
             "joined_at": rec.get("joined_at"),
         }
 

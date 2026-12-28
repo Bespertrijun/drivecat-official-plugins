@@ -53,7 +53,7 @@ class GroupRouteTests(unittest.IsolatedAsyncioTestCase):
             "role": "owner",
             "nickname": "我",
             "status": "active",
-            "key_b64u": base64.urlsafe_b64encode(os.urandom(32)).rstrip(b"=").decode(),
+            "key_b64u": base64.urlsafe_b64encode(gc.new_group_key()).rstrip(b"=").decode(),
             "joined_at": 1733500000,
         }
 
@@ -99,6 +99,27 @@ class GroupRouteTests(unittest.IsolatedAsyncioTestCase):
         data = resp.json()
         self.assertIs(data["series_sync_supported"], bool(self.svc.sync.supported))
         self.assertEqual([g["group_id"] for g in data["groups"]], [self.gid])
+
+    async def test_local_target_survives_reload_and_unrelated_settings(self):
+        self.svc.groups[self.gid].update(group_id=self.gid, member_secret="test-secret")
+        url = f"{BASE}/groups/{self.gid}/local-settings"
+        target = {"default_drive_id": 1, "default_parent_id": "1234567890123456789",
+                  "default_target_label": "/影视/电影"}
+        async with self.client() as c:
+            saved = await c.put(url, json=target, headers=HEADERS)
+            self.assertEqual(saved.status_code, 200, saved.text)
+            self.assertEqual({k: saved.json()[k] for k in target}, target)
+            updated = await c.put(url, json={"auto_seed": False}, headers=HEADERS)
+            self.assertEqual(updated.status_code, 200, updated.text)
+            self.svc.groups = self.svc.gstore.load_index()
+            resp = await c.get(f"{BASE}/groups", headers=HEADERS)
+            self.assertEqual(resp.status_code, 200, resp.text)
+            group, = resp.json()["groups"]
+            self.assertEqual({k: group[k] for k in target}, target)
+            self.assertFalse(group["auto_seed"])
+            root = await c.put(url, json={"default_parent_id": "0", "default_target_label": "/"}, headers=HEADERS)
+            self.assertEqual(root.json()["default_parent_id"], "0")
+            self.assertEqual(root.json()["default_target_label"], "/")
 
     # ── 保种 ──
 

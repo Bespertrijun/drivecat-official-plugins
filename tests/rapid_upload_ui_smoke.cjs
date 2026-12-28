@@ -83,6 +83,7 @@ function route (method, path, body) {
     for (const k of ['name', 'description', 'announcement']) if (k in body) state.groups[0].profile[k] = body[k]
     return state.groups[0]
   }
+  if (path === '/groups/gA1/local-settings' && method === 'PUT') return Object.assign(state.groups[0], body)
   if (path === '/groups/gA1/mark-read' && method === 'POST') {
     Object.assign(state.groups[0], { unread_count: 0, has_update: false, last_read_ver: 9 })
     return state.groups[0]
@@ -189,7 +190,12 @@ function route (method, path, body) {
     return { ...state.shares[0], title: body.title || 'Show 等 2 项', password: body.password, skipped: [{ path: 'Show/x.mkv', reason: '缺少 SHA1' }] }
   }
   if (path === '/codes/export') return { text: '115://movie.mkv|3000|' + 'A'.repeat(40), count: 1, total_size: 3000, skipped: [] }
-  if (path === '/drives') return { drives: [{ id: 2, name: '我的115', is_active: true }] }
+  if (path === '/drives') return { drives: [{ id: 2, name: '我的115', is_active: true }, { id: 3, name: '备用115', is_active: true }] }
+  if (path.startsWith('/drives/3/browse')) {
+    const parent = new URL('http://x' + path).searchParams.get('parent_id')
+    const dirs = { '0': ['70', '影视'], '70': ['1234567890123456789', '电影'], '1234567890123456789': ['80', '新片'] }
+    return { items: dirs[parent] ? [{ id: dirs[parent][0], name: dirs[parent][1], is_dir: true }] : [] }
+  }
   if (path.startsWith('/drives/2/browse')) {
     const parent = new URL('http://x' + path).searchParams.get('parent_id')
     return { items: parent === '0' ? [{ id: '50', name: 'Inbox', is_dir: true, size: 0 }] : [] }
@@ -712,6 +718,55 @@ async function open (page) {
   assert.match(await evaluate(`document.querySelector('#bt-tg-api').value`), /key=\*\*\*/)
   await noImg()
 
+  // 群默认目录：在第二个网盘选多级目录；保存后重建选择器，回显路径并按原始 ID 浏览。
+  const waitDir = name => until(`document.querySelector('#gs-picker .entry .name')?.textContent === ${JSON.stringify(name)}`, name)
+  await waitDir('Inbox')
+  assert.equal(await text('#gs-picker .dp-default'), '本群默认秒存目录：未设置')
+  await setCheck('#gs-setdef', true)
+  const selectDrive = id => evaluate(`(() => {
+    const drive = document.querySelector('#gs-picker .dp-drive')
+    drive.value = ${id}
+    drive.dispatchEvent(new Event('change'))
+  })()`)
+  await selectDrive(3)
+  await waitDir('影视')
+  await click('#gs-picker .entry')
+  await waitDir('电影')
+  await click('#gs-picker .entry')
+  await waitDir('新片')
+  await click('[data-g=local]')
+  await until(`document.querySelector('#gs-setdef')?.checked === false`, 'group settings reloaded')
+  const localBody = () => lastCall('PUT', '/groups/gA1/local-settings').body
+  assert.equal(localBody().default_drive_id, 3)
+  assert.equal(localBody().default_parent_id, '1234567890123456789')
+  assert.equal(localBody().default_target_label, '/影视/电影')
+  await waitDir('新片')
+  assert.equal(await text('#gs-picker .dp-current'), '当前选择：备用115 /影视/电影')
+  await click('#gs-picker .entry')
+  await until(`document.querySelector('#gs-picker .dp-current').textContent.endsWith('/新片')`, 'browse below default')
+  assert.match(await text('#gs-picker .dp-default'), /备用115 \/影视\/电影$/)
+  await setCheck('#gs-seed', true)
+  await click('[data-g=local]')
+  await waitDir('新片')
+  assert.deepEqual(localBody(), { remote_save_enabled: false, auto_seed: true })
+  await click('#gs-picker .crumb')
+  await waitDir('影视')
+
+  // 根目录也可显式保存；原网盘停用时不能悄悄改用首个可用网盘。
+  await setCheck('#gs-setdef', true)
+  await click('[data-g=local]')
+  await until(`document.querySelector('#gs-picker .dp-default')?.textContent === '本群默认秒存目录：备用115 /'`, 'saved root')
+  assert.equal(localBody().default_parent_id, '0')
+  state.groups[0].default_drive_id = 99
+  await click('[data-g=local]')
+  await until(`document.querySelector('#gs-picker .dp-default')?.textContent.includes('原网盘不可用')`, 'missing drive')
+  assert.equal(await evaluate(`document.querySelector('#gs-picker .dp-drive').value`), '')
+  await setCheck('#gs-setdef', true)
+  await click('[data-g=local]')
+  assert.match(await text('#g-msg'), /请先选择默认网盘和目录/)
+  await selectDrive(2)
+  await waitDir('Inbox')
+
   // 建群：backup_required → 备份引导弹窗（口令 < 8 拒绝，合格后导出）
   await setValue('#gc-name', '新群')
   await setValue('#gc-nick', '群主')
@@ -887,7 +942,7 @@ async function open (page) {
 
   assert.equal(await evaluate('window.__xss === undefined'), true)
   assert.deepEqual(errors, [])
-  console.log('PASS: index tabs (shares/pause/XSS, receive password+tree+picker+task, settings, export), share page (multi-select, relay setup, create, codes, close), share group mode (multi-group pick, series hint, sequential publish, retry failed, close), groups tab (alerts, claim seed, series sync, auto-sync gate, my seeds pause/remove), import page (fixed target, progress, close), mobile width')
+  console.log('PASS: index tabs (shares/pause/XSS, receive password+tree+picker+task, settings, export), share page (multi-select, relay setup, create, codes, close), share group mode (multi-group pick, series hint, sequential publish, retry failed, close), groups tab (default directory, alerts, claim seed, series sync, auto-sync gate, my seeds pause/remove), import page (fixed target, progress, close), mobile width')
 })().catch(async error => {
   console.error(error)
   if (socket && socket.readyState === 1) {

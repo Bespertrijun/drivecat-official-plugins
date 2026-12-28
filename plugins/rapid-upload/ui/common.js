@@ -233,12 +233,20 @@
 
   function DirPicker(container, opts) {
     opts = opts || {}
+    var saved = opts.defaultTarget
     container.innerHTML =
+      (saved ? '<div class="msg dp-default"></div>' : '') +
       '<label class="field">目标网盘</label><select class="dp-drive"></select>' +
       '<label class="field">' + (opts.files ? '选择要导出的文件或目录' : '保存到目录（点击进入子目录，当前所在目录即为目标）') + '</label>' +
       '<div class="picker"><div class="crumbs dp-crumbs"></div><div class="dirlist dp-list"></div></div>' +
       (opts.files ? '' : '<div class="hint dp-current" style="margin-top:6px"></div>') +
       '<div class="msg dp-msg"></div>'
+    var info = $('.dp-default', container)
+    var savedId = String((saved && saved.parent_id) || '0')
+    var savedPath = savedId === '0' ? '/' : (saved.label || '目录 ID ' + savedId)
+    if (saved) {
+      info.textContent = '本群默认秒存目录：' + (saved.drive_id == null ? '未设置' : '网盘 ' + saved.drive_id + ' ' + savedPath)
+    }
     var driveSel = $('.dp-drive', container)
     var crumbs = $('.dp-crumbs', container)
     var list = $('.dp-list', container)
@@ -247,9 +255,16 @@
     var entries = []
     var checked = dict()
 
+    function pathLabel() {
+      return '/' + stack.slice(1).map(function (c) { return c.name }).join('/')
+    }
+
     function render() {
       var current = $('.dp-current', container)
-      if (current) current.textContent = '将保存到：' + (driveSel.selectedOptions[0] ? driveSel.selectedOptions[0].textContent : '') + ' /' + stack.slice(1).map(function (c) { return c.name }).join('/')
+      if (current) {
+        var prefix = saved ? '当前选择：' : '将保存到：'
+        current.textContent = driveSel.value ? prefix + driveSel.selectedOptions[0].textContent + ' ' + pathLabel() : ''
+      }
       crumbs.innerHTML = stack.map(function (c, i) {
         return (i ? '<span class="crumb-sep">/</span>' : '') + '<span class="crumb" data-i="' + i + '">' + esc(c.name) + '</span>'
       }).join('')
@@ -301,6 +316,19 @@
       driveSel.innerHTML = drives.length
         ? drives.map(function (d) { return '<option value="' + d.id + '">' + esc(d.name) + '</option>' }).join('')
         : '<option value="">没有可用的 115 网盘</option>'
+      if (saved && saved.drive_id != null) {
+        driveSel.value = String(saved.drive_id)
+        var option = driveSel.selectedOptions[0]
+        if (!option) {
+          info.classList.add('warn')
+          info.textContent += '（原网盘不可用，请重新选择）'
+          if (drives.length) driveSel.insertAdjacentHTML('afterbegin', '<option value="" selected disabled>请选择网盘</option>')
+          return
+        }
+        info.textContent = '本群默认秒存目录：' + option.textContent + ' ' + savedPath
+        // 只保存了目标 ID 和路径，无法由路径推导各级父目录 ID。完整路径作为一个面包屑，仍可返回根目录。
+        if (savedId !== '0') stack.push({ id: savedId, name: savedPath.replace(/^\//, '') })
+      }
       return load()
     }).catch(function (err) { setMsg(msg, err.message, 'err') })
 
@@ -311,7 +339,7 @@
         return {
           drive_id: Number(driveSel.value) || 0,
           parent_id: cur.id,
-          label: '/' + stack.slice(1).map(function (c) { return c.name }).join('/'),
+          label: pathLabel(),
         }
       },
       picked: function () {
