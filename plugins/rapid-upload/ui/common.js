@@ -240,6 +240,7 @@
       (opts.files ? '' : '<div class="hint dp-current" style="margin-top:6px"></div>') +
       '<div class="msg dp-msg"></div>'
     var driveSel = $('.dp-drive', container)
+    if (window.DriveCatDropdown) DriveCatDropdown.enhance(driveSel)
     var crumbs = $('.dp-crumbs', container)
     var list = $('.dp-list', container)
     var msg = $('.dp-msg', container)
@@ -310,6 +311,7 @@
           stack = [{ id: '0', name: '根目录' }, { id: String(init.parent_id), name: leaf }]
         }
       }
+      if (driveSel._dcSelect) driveSel._dcSelect.refresh()
       return load()
     }).catch(function (err) { setMsg(msg, err.message, 'err') })
 
@@ -320,6 +322,7 @@
         var exists = Array.prototype.some.call(driveSel.options, function (o) { return Number(o.value) === Number(driveId) })
         if (!exists) return
         driveSel.value = String(driveId)
+        if (driveSel._dcSelect) driveSel._dcSelect.refresh()
         if (parentId && String(parentId) !== '0') {
           var parts = String(label || '').split('/').filter(Boolean)
           var leaf = parts.length ? parts[parts.length - 1] : String(parentId)

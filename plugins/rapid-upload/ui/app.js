@@ -164,7 +164,11 @@
   function applySettingsToForm(s) {
     currentSettings = s || {}
     Object.keys(FIELDS).forEach(function (k) {
-      if (currentSettings[k] !== undefined && $(FIELDS[k])) $(FIELDS[k]).value = currentSettings[k]
+      var el = $(FIELDS[k])
+      if (currentSettings[k] !== undefined && el) {
+        el.value = currentSettings[k]
+        if (el._dcSelect) el._dcSelect.refresh()
+      }
     })
     pendingDefaultDir = {
       drive_id: Number(currentSettings.default_receive_drive_id) || 0,
@@ -417,6 +421,7 @@
       }
       return
     }
+    if (window.DriveCatDropdown) DriveCatDropdown.enhance($('#set-default-tab'))
     function getDefaultTarget() {
       var did = Number(currentSettings.default_receive_drive_id) || 0
       if (!did) return null
