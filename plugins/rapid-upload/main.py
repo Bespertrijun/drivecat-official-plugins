@@ -24,12 +24,14 @@ if _plugin_dir not in sys.path:
     sys.path.insert(0, _plugin_dir)
 
 from app.plugin.base import PluginContext, PluginInterface, PluginMeta  # noqa: E402
+from rapid_group_bot_net import BotNet  # noqa: E402
 from rapid_group_bots import BotManager  # noqa: E402
 from rapid_group_notify import FollowNotifier  # noqa: E402
 from rapid_groups import GroupService  # noqa: E402
+from rapid_inbox import InboxManager  # noqa: E402
 from rapid_receive import ReceiveService  # noqa: E402
 from rapid_relay import RelaySessions  # noqa: E402
-from rapid_routes import build_router  # noqa: E402
+from rapid_routes import build_public_inbox_router, build_router  # noqa: E402
 from rapid_share import ShareService  # noqa: E402
 from rapid_store import JsonStore  # noqa: E402
 
@@ -45,6 +47,10 @@ class RapidUploadPlugin(PluginInterface):
         self.shares: Optional[ShareService] = None
         self.receiver: Optional[ReceiveService] = None
         self.groups: Optional[GroupService] = None
+        self.bot_net: Optional[BotNet] = None
+        self.inbox: Optional[InboxManager] = None
+        self.public_inbox_enabled: bool = False
+        self.public_inbox_error: str = ""
         # manifest.json 是元数据唯一来源；version 由发布流程按 git tag 注入
         manifest_path = Path(__file__).parent / "manifest.json"
         with open(manifest_path, "r", encoding="utf-8") as f:
@@ -75,14 +81,31 @@ class RapidUploadPlugin(PluginInterface):
         self.groups.receiver = self.receiver
 
         context.register_router(build_router(self), prefix="/rapid", tags=["115 秒传"])
+        caps = getattr(context, "capabilities", None) or frozenset()
+        self.public_inbox_enabled = False
+        self.public_inbox_error = ""
+        if "public_router" in caps:
+            try:
+                context.register_router(
+                    build_public_inbox_router(self), prefix="/rapid-inbox",
+                    tags=["115 秒传（外部接收）"], public=True,
+                )
+                self.public_inbox_enabled = True
+            except TypeError as exc:
+                self.public_inbox_error = f"当前 DriveCat 版本不支持免登录 Webhook 接口，请升级 DriveCat（{exc}）"
+        else:
+            self.public_inbox_error = "当前 DriveCat 版本不支持免登录 Webhook 接口，请升级 DriveCat"
+
         await self.receiver.start()
         await self.shares.start()
         # 最后启动：start() 里 attach_groups + reconcile，让 hub 同时按活跃分享与活跃群组建连
         await self.groups.start()
-        # Bot 最后启动：groups.start() 读完群索引后才知道哪些群由本机当群主、配了 Bot；
-        # 同 Token 共享一个 getUpdates、同 OneBot 端点共享一条 WS（rapid_group_bot_net.BotNet）
-        self.groups.bots = BotManager(self.groups)
+        # 群 Bot 与个人渠道接收共用插件级同一个 BotNet：同一 TG Token 只跑一条 getUpdates，绝不 409
+        self.bot_net = BotNet(logger, self.groups.clock)
+        self.groups.bots = BotManager(self.groups, net=self.bot_net, shared_net=True)
         await self.groups.bots.start()
+        self.inbox = InboxManager(self, net=self.bot_net, shared_net=True, clock=self.groups.clock)
+        await self.inbox.start()
         # 个人「单资源自动追更完成」通知：宿主不给插件推送接口，由插件自己经 TG / Webhook 发
         # （独立 BotNet、只发不轮询，与群 Bot 共用 Token 也不会 409）
         self.groups.notifier = FollowNotifier(self.groups)
@@ -112,11 +135,15 @@ class RapidUploadPlugin(PluginInterface):
                 stack.push_async_callback(self.groups.close)
             if self.receiver is not None:
                 stack.push_async_callback(self.receiver.close)
-            # 最后压栈 = 最先执行：先停 Bot（取消轮询 / WS / 进行中的 /save 并等收尾，再关 Bot 自己的
-            # aiohttp 会话），之后才关接收任务与群组，避免关停期间 Bot 还在调用已关闭的服务
+            # 先关共享 BotNet 的底层会话（逆序执行，所以最先压栈 = 在 BotManager / InboxManager 取消任务之后关闭）
+            if self.bot_net is not None:
+                stack.push_async_callback(self.bot_net.close)
+            # 最后压栈 = 最先执行：先停 Bot 与个人接收（取消轮询 / 进行中任务），之后才关共享 BotNet 与接收服务
             bots = getattr(self.groups, "bots", None) if self.groups is not None else None
             if bots is not None:
                 stack.push_async_callback(bots.close)
+            if self.inbox is not None:
+                stack.push_async_callback(self.inbox.close)
             # 追更通知最后压栈 = 最先执行：先取消进行中的发送并关掉它自己的 aiohttp 会话，
             # 避免卸载过程中任务结束回调再用已关闭的会话发通知
             notifier = getattr(self.groups, "notifier", None) if self.groups is not None else None

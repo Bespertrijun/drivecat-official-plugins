@@ -7,7 +7,7 @@
 import sys
 from typing import Any, Callable, Dict, List, Optional
 
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, Query, Request
 from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel, Field
 
@@ -78,6 +78,19 @@ class RelayTestBody(BaseModel):
     # P0-05 C：目标不是当前配置的 Relay、且未通过 check_relay_url（https + 全部公网）时，
     # 只有用户显式勾选「允许测试局域网地址」才发 /healthz（不带任何凭证、禁止重定向）
     allow_private: bool = False
+
+
+class QuickReceiveBody(BaseModel):
+    text: str = Field(max_length=MAX_TEXT_CHARS)
+    password: str = Field(default="", max_length=1000)
+    drive_id: Optional[int] = None
+    parent_id: Optional[str] = Field(default=None, max_length=200)
+    target_label: str = Field(default="", max_length=1000)
+
+
+class PublicInboxBody(BaseModel):
+    text: str = Field(max_length=131072)
+    password: str = Field(default="", max_length=1000)
 
 
 def _error(exc: UserError) -> JSONResponse:
@@ -306,6 +319,46 @@ def build_router(plugin: Any) -> APIRouter:
             selected_item_ids=body.selected_item_ids, selected_empty_dirs=body.selected_empty_dirs,
         ))
 
+    @router.post("/receive/quick")
+    async def quick_receive(body: QuickReceiveBody):
+        """一键接收（仪表盘快捷卡片用）：自动从文案中抽取分享链接与提取码，存到指定或默认目录。"""
+        async def run():
+            from rapid_inbox import extract_share_payload
+
+            extracted = extract_share_payload(body.text, explicit_password=body.password)
+            if extracted is None:
+                raise UserError("未识别到有效的分享链接或 115:// 分享码", 400)
+            link_text, pwd = extracted
+            if body.drive_id:
+                drive_id = int(body.drive_id)
+                parent_id = str(body.parent_id or "0")
+                label = body.target_label or "/"
+            else:
+                drive_id, parent_id, label = plugin.inbox._default_target()
+            return await plugin.receiver.create_task(
+                text=link_text, password=pwd, drive_id=drive_id,
+                parent_id=parent_id, target_label=label,
+            )
+        return await _guard(run)
+
+    # ── 个人外部渠道接收配置（TG Bot 私聊 + 入站 Webhook） ──
+
+    @router.get("/inbox")
+    async def get_inbox():
+        return plugin.inbox.public_config()
+
+    @router.put("/inbox")
+    async def put_inbox(body: Dict[str, Any]):
+        return await _guard(lambda: plugin.inbox.configure(body))
+
+    @router.post("/inbox/webhook-token")
+    async def rotate_inbox_token():
+        return await _guard(lambda: _async_val(plugin.inbox.rotate_webhook_token()))
+
+    @router.post("/inbox/test")
+    async def test_inbox():
+        return await _guard(lambda: plugin.inbox.send_test())
+
     @router.get("/receive/tasks")
     async def list_tasks():
         return {"tasks": plugin.receiver.list_tasks()}
@@ -374,5 +427,42 @@ def build_router(plugin: Any) -> APIRouter:
     # ── 群组（rapid_group_routes.py；_guard 作为参数传入，避免两个模块互相导入） ──
     from rapid_group_routes import build_group_routes
     build_group_routes(router, plugin, _guard)
+
+    return router
+
+
+async def _async_val(value: Any) -> Any:
+    return value
+
+
+def _extract_bearer_or_header(request: Request) -> str:
+    header = request.headers.get("X-Inbox-Token")
+    if header:
+        return header.strip()
+    auth = request.headers.get("Authorization") or ""
+    if auth.lower().startswith("bearer "):
+        return auth[7:].strip()
+    return ""
+
+
+def build_public_inbox_router(plugin: Any) -> APIRouter:
+    """免登录外部入站 Webhook 路由器（挂在 /api/plugins/{plugin_id}/rapid-inbox，public=True）。"""
+    router = APIRouter()
+
+    @router.post("/receive")
+    async def receive_via_webhook(request: Request, body: PublicInboxBody):
+        client_ip = request.client.host if request.client and request.client.host else "unknown"
+        token = _extract_bearer_or_header(request)
+        try:
+            return await plugin.inbox.handle_webhook(
+                client_ip=client_ip, token=token, text=body.text, password=body.password,
+            )
+        except UserError as exc:
+            headers = {}
+            retry = exc.extra.get("retry_after")
+            if retry:
+                headers["Retry-After"] = str(retry)
+            return JSONResponse(status_code=exc.status, content={"detail": exc.message, **exc.extra},
+                                headers=headers)
 
     return router

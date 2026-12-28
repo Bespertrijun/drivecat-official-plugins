@@ -8,6 +8,8 @@
 </head>
 <body>
   <div id="app">
+    <div id="widget-view" class="widget-app hidden"></div>
+    <div id="full-view">
     <div class="tabs" id="tabs">
       <button class="tab active" data-tab="shares">我的分享</button>
       <button class="tab" data-tab="receive">接收秒传</button>
@@ -61,6 +63,35 @@
     <!-- 设置 -->
     <section class="panel" id="panel-settings">
       <h2>设置</h2>
+      <div class="card">
+        <h3 style="margin-top:0">入口与默认接收目录</h3>
+        <p class="hint">自定义打开「115 秒传」时的默认页面，以及仪表盘快速接收卡片、接收秒传、外部渠道（Telegram / Webhook）自动保存的默认 115 目录。</p>
+        <div class="grid2">
+          <div>
+            <label class="field" for="set-default-tab">默认打开页面</label>
+            <select id="set-default-tab">
+              <option value="shares">我的分享</option>
+              <option value="receive">接收秒传</option>
+              <option value="groups">群组</option>
+              <option value="codes">分享码</option>
+            </select>
+          </div>
+          <div>
+            <label class="field">当前默认接收目录</label>
+            <div class="inline" style="align-items:center">
+              <input type="text" id="set-default-dir-display" readonly placeholder="未设置">
+              <button class="btn" id="set-default-dir-toggle" type="button">选择目录</button>
+              <button class="btn danger" id="set-default-dir-clear" type="button">清除</button>
+            </div>
+          </div>
+        </div>
+        <div id="set-default-dir-box" class="hidden" style="margin-top:10px">
+          <div id="set-default-dir-picker"></div>
+          <div class="row end">
+            <button class="btn small primary" id="set-default-dir-apply" type="button">设为默认目录</button>
+          </div>
+        </div>
+      </div>
       <div class="card">
         <h3 style="margin-top:0">Relay 中转服务</h3>
         <p class="hint">创建分享时把加密后的文件清单存到这里，并通过它转发校验请求。接收时链接里自带 Relay 地址；局域网内的自建 Relay 只有在这里配置后才允许连接。</p>
@@ -120,12 +151,65 @@
         </div>
         <div class="msg" id="gn-msg"></div>
       </div>
+
+      <div class="card" style="margin-top:12px">
+        <h3 style="margin-top:0">个人外部渠道接收分享</h3>
+        <p class="hint">无需打开网页：把别人分享的链接（支持自动识别附带提取码）转发给 Telegram Bot 或调用入站 Webhook，即可自动秒存到上方配置的「默认接收目录」。</p>
+
+        <h4 style="margin:10px 0 4px">Telegram Bot 私聊接收</h4>
+        <p class="hint">可与群组 Bot 共用同一个 Token（底层共享一条轮询连接，不会冲突）。仅响应白名单用户的私聊消息。</p>
+        <label class="row"><input type="checkbox" id="in-tg-en"> 启用 Telegram 私聊自动接收</label>
+        <div class="grid2">
+          <div>
+            <label class="field" for="in-tg-token">Bot Token</label>
+            <input type="password" id="in-tg-token" autocomplete="off" placeholder="123456:ABC…">
+          </div>
+          <div>
+            <label class="field" for="in-tg-api">API 反代（可选）</label>
+            <input type="text" id="in-tg-api" placeholder="https://api.telegram.org">
+          </div>
+        </div>
+        <label class="field" for="in-tg-users">允许投递的 Telegram 用户 ID 白名单（必填，多个用逗号或空格分隔）</label>
+        <input type="text" id="in-tg-users" placeholder="例如：123456789, 987654321">
+        <label class="row"><input type="checkbox" id="in-tg-reply" checked> 秒存完成后私聊回复结果</label>
+        <div class="msg" id="in-tg-status"></div>
+
+        <h4 style="margin:14px 0 4px">通用入站 Webhook（快捷指令 / 企业微信 / 飞书 / 脚本）</h4>
+        <div id="in-wh-unavail" class="notice hidden"></div>
+        <label class="row"><input type="checkbox" id="in-wh-en"> 启用入站 Webhook 接收</label>
+        <label class="field" for="in-wh-endpoint">请求地址（POST JSON：<span class="mono">{"text":"分享链接与提取码"}</span>，请求头带 <span class="mono">X-Inbox-Token</span> 或 <span class="mono">Authorization: Bearer &lt;密钥&gt;</span>）</label>
+        <div class="inline">
+          <input type="text" id="in-wh-endpoint" readonly class="mono">
+          <button class="btn" id="in-wh-copy-url" type="button">复制地址</button>
+        </div>
+        <label class="field">Webhook 密钥（本地只保存摘要，生成时仅展示一次）</label>
+        <div class="row" style="margin-top:4px">
+          <span class="hint" id="in-wh-token-state">尚未生成密钥</span>
+          <button class="btn small" id="in-wh-rotate" type="button">生成 / 重置密钥</button>
+        </div>
+        <div id="in-wh-new-token-box" class="linkbox hidden">
+          <input type="text" id="in-wh-new-token" readonly class="mono">
+          <button class="btn small" id="in-wh-copy-token" type="button">复制密钥</button>
+        </div>
+        <label class="row"><input type="checkbox" id="in-wh-notify-tg"> Webhook 接收完成后，推送结果到白名单首位 Telegram 用户</label>
+        <label class="field" for="in-wh-notify-url">完成回调 Webhook URL（可选，任务结束时 POST 结果 JSON）</label>
+        <input type="text" id="in-wh-notify-url" placeholder="https://…">
+
+        <div class="row end" style="margin-top:12px">
+          <button class="btn" id="in-test" type="button">发送测试</button>
+          <button class="btn primary" id="in-save" type="button">保存渠道设置</button>
+        </div>
+        <div class="msg" id="in-msg"></div>
+      </div>
     </section>
+    </div>
   </div>
 
+  <script src="../_shared/dropdown.js"></script>
   <script src="common.js"></script>
   <script src="../_shared/sdk.js"></script>
   <script src="groups.js"></script>
+  <script src="widget.js"></script>
   <script src="app.js"></script>
 </body>
 </html>

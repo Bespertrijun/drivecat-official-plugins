@@ -28,7 +28,13 @@ DEFAULT_SETTINGS: Dict[str, Any] = {
     "receiver_concurrency": 1,
     "receiver_interval_ms": 500,
     "group_create_token": "",
+    "default_tab": "shares",
+    "default_receive_drive_id": 0,
+    "default_receive_parent_id": "0",
+    "default_receive_target_label": "",
 }
+
+VALID_TABS = ("shares", "receive", "groups", "codes")
 
 # (最小值, 最大值)
 SETTING_BOUNDS: Dict[str, tuple] = {
@@ -192,6 +198,37 @@ def coerce_setting(key: str, value: Any) -> Any:
             raise ValueError("建群口令不能超过 256 个字符")
         if any(ord(c) < 0x20 or ord(c) == 0x7f for c in value):
             raise ValueError("建群口令不能包含控制字符")
+        return value
+    if key == "default_tab":
+        if not isinstance(value, str) or value.strip() not in VALID_TABS:
+            raise ValueError(f"默认打开页面必须是 {' / '.join(VALID_TABS)} 之一")
+        return value.strip()
+    if key == "default_receive_drive_id":
+        if value is None or value == "":
+            return 0
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or int(value) != value:
+            raise ValueError("默认接收网盘 ID 必须是整数")
+        value = int(value)
+        if value < 0:
+            raise ValueError("默认接收网盘 ID 不能为负数")
+        return value
+    if key == "default_receive_parent_id":
+        if value is None:
+            return "0"
+        if not isinstance(value, str):
+            raise ValueError("默认接收目录 ID 必须是字符串")
+        value = value.strip() or "0"
+        if len(value) > 200 or any(ord(c) < 0x20 or ord(c) == 0x7f for c in value):
+            raise ValueError("默认接收目录 ID 格式不对")
+        return value
+    if key == "default_receive_target_label":
+        if value is None:
+            return ""
+        if not isinstance(value, str):
+            raise ValueError("默认接收目录名称必须是字符串")
+        value = value.strip()
+        if len(value) > 1000 or any(ord(c) < 0x20 or ord(c) == 0x7f for c in value):
+            raise ValueError("默认接收目录名称格式不对")
         return value
     low, high = SETTING_BOUNDS[key]
     if isinstance(value, bool) or not isinstance(value, (int, float)) or int(value) != value:

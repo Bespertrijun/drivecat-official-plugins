@@ -31,6 +31,12 @@
         "icon": "FlashOutline",
         "match": { "drive_type": "115", "is_dir": true },
         "entry": "ui/import.html"
+      },
+      {
+        "position": "dashboard.widget",
+        "label": "115 秒传快速接收",
+        "icon": "FlashOutline",
+        "match": { "card": "quick_receive" }
       }
     ]
   }

@@ -97,10 +97,11 @@ def parse_command(text: str, bot_name: str = "", self_at: str = "") -> Tuple[str
 
 
 class BotManager:
-    def __init__(self, svc: Any, net: Optional[BotNet] = None):
+    def __init__(self, svc: Any, net: Optional[BotNet] = None, *, shared_net: bool = False):
         self.svc = svc
         self.log = svc.log
         self.net = net or BotNet(svc.log, svc.clock)
+        self._shared_net = shared_net
         self._uses: Dict[str, Dict[str, str]] = {}      # gid → {"tg": key, "ob": key}
         self._locks: Dict[str, asyncio.Lock] = {}
         self._tasks: Set[asyncio.Task] = set()
@@ -125,8 +126,12 @@ class BotManager:
             t.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
         self._tasks.clear()
-        self._uses.clear()
-        await self.net.close()                  # 先停全部轮询 / 连接，最后关 aiohttp 会话
+        if self._shared_net:
+            for gid in list(self._uses):
+                await self.deactivate(gid)
+        else:
+            self._uses.clear()
+            await self.net.close()                  # 先停全部轮询 / 连接，最后关 aiohttp 会话
 
     def _spawn(self, coro: Awaitable[Any]) -> None:
         if self._closing:
@@ -310,6 +315,9 @@ class BotManager:
                 if otg.get("token") == token and str(otg.get("api_base") or "").rstrip("/") != api_base:
                     # 2.15：同一 Token 只能有一个 getUpdates：不同 API 地址会双轮询导致 409
                     raise UserError("这个 Bot Token 已在另一个群使用不同的 TG API 地址，请统一 API 地址", 409)
+            conflict_fn = getattr(self.net, "tg_conflict", None)
+            if callable(conflict_fn) and conflict_fn(token, api_base, ignore_owner="groups"):
+                raise UserError("这个 Bot Token 已在个人接收渠道中使用不同的 TG API 地址，请统一 API 地址", 409)
 
         ws_url = self._endpoint(ob_in.get("ws_url", ob_old.get("ws_url", "")), "wss", "ws", "OneBot WebSocket ",
                                 lan_plain=True)
@@ -378,10 +386,17 @@ class BotManager:
         if tg.get("enabled") and tg.get("token"):
             key = self.net.tg_key(tg["token"], tg.get("api_base", ""))
             try:
-                poller = self.net.tg(tg["token"], tg.get("api_base", ""), handler=self._on_tg,
-                                     offset_load=lambda k=key: self._offset_load(k),
-                                     offset_save=lambda off, k=key: self._offset_save(k, off),
-                                     on_alert=lambda m, k=key: self._alert(k, "tg", m))
+                tg_fn = getattr(self.net, "tg_subscribe", None)
+                if callable(tg_fn):
+                    poller = tg_fn("groups", tg["token"], tg.get("api_base", ""), handler=self._on_tg,
+                                   offset_load=lambda k=key: self._offset_load(k),
+                                   offset_save=lambda off, k=key: self._offset_save(k, off),
+                                   on_alert=lambda m, k=key: self._alert(k, "tg", m))
+                else:
+                    poller = self.net.tg(tg["token"], tg.get("api_base", ""), handler=self._on_tg,
+                                         offset_load=lambda k=key: self._offset_load(k),
+                                         offset_save=lambda off, k=key: self._offset_save(k, off),
+                                         on_alert=lambda m, k=key: self._alert(k, "tg", m))
             except BotApiError as exc:
                 # 2.15：同一 Token 已在别的群用不同 API 地址轮询：本群不启动 TG（避免双轮询 409），写告警
                 poller = None
@@ -405,7 +420,11 @@ class BotManager:
         uses = self._uses.pop(gid, {})
         still = {(k, v) for u in self._uses.values() for k, v in u.items()}
         if uses.get("tg") and ("tg", uses["tg"]) not in still:
-            await self.net.release_tg(uses["tg"])
+            unsub = getattr(self.net, "tg_unsubscribe", None)
+            if callable(unsub):
+                await unsub("groups", uses["tg"])
+            else:
+                await self.net.release_tg(uses["tg"])
         if uses.get("ob") and ("ob", uses["ob"]) not in still:
             await self.net.release_ob(uses["ob"])
 

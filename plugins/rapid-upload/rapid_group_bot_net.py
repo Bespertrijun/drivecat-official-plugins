@@ -141,12 +141,32 @@ class TelegramPoller(_Runner):
         super().__init__(net)
         self.token = token
         self.api_base = (api_base or TG_API).rstrip("/")
-        self.handler = handler
+        self.handlers: Dict[str, TgHandler] = {"default": handler}
+        self.alerts: Dict[str, Alert] = {"default": on_alert}
         self.offset_load = offset_load
         self.offset_save = offset_save
-        self.on_alert = on_alert
         self._done_ids: set = set()  # 2.15 ⑦：已处理完但暂未确认（前面有未完成条目）的 update_id，重拉时跳过防重放
         self.me: Dict[str, Any] = {}  # getMe（username 用于识别 @Bot 和 /cmd@BotName）
+
+    @property
+    def handler(self) -> TgHandler:
+        return self.handlers.get("default") or next(iter(self.handlers.values()))
+
+    @handler.setter
+    def handler(self, value: TgHandler) -> None:
+        self.handlers["default"] = value
+
+    @property
+    def on_alert(self) -> Alert:
+        return self.alerts.get("default") or next(iter(self.alerts.values()))
+
+    @on_alert.setter
+    def on_alert(self, value: Alert) -> None:
+        self.alerts["default"] = value
+
+    async def _handle_update(self, update: Dict[str, Any]) -> None:
+        for fn in list(self.handlers.values()):
+            await fn(self, update)
 
     def __repr__(self) -> str:
         return f"TelegramPoller({self.api_base}, token=***)"
@@ -222,10 +242,11 @@ class TelegramPoller(_Runner):
         self.stopped = True
         self.error = message
         self.log.warning(f"[RapidUpload] TG Bot 已停止轮询：{message}")
-        try:
-            self.on_alert(message)
-        except Exception as exc:  # noqa: BLE001
-            self.log.warning(f"[RapidUpload] 写入 Bot 告警失败: {type(exc).__name__}: {exc}")
+        for cb in list(self.alerts.values()):
+            try:
+                cb(message)
+            except Exception as exc:  # noqa: BLE001
+                self.log.warning(f"[RapidUpload] 写入 Bot 告警失败: {type(exc).__name__}: {exc}")
 
     async def _wait_capacity(self) -> int:
         """2.15：返回当前可派发名额；队列已满时先等至少一条处理任务结束再拉取（绝不拉回放不进队列的 update）。"""
@@ -313,7 +334,7 @@ class TelegramPoller(_Runner):
                 elif not self._fresh(update, now, draining):
                     states.append(True)
                 else:
-                    task = self._dispatch(self.handler(self, update))
+                    task = self._dispatch(self._handle_update(update))
                     blocked = task is None
                     states.append(task)
             await self._settle([s for s in states if isinstance(s, asyncio.Task)])
@@ -514,19 +535,51 @@ class BotNet:
     def _base(api_base: str) -> str:
         return (api_base or TG_API).rstrip("/")
 
-    def tg_conflict(self, token: str, api_base: str) -> bool:
-        """同一 Token 已有轮询器、但 API 地址不同 → 冲突（调用方应拒绝配置）。"""
+    def tg_conflict(self, token: str, api_base: str, *, ignore_owner: Optional[str] = None) -> bool:
+        """同一 Token 已有其他订阅者在不同的 API 地址上轮询 → 冲突（调用方应拒绝配置）。"""
         poller = self.telegram.get(self.tg_key(token))
-        return poller is not None and poller.api_base != self._base(api_base)
+        if poller is None or poller.api_base == self._base(api_base):
+            return False
+        if ignore_owner is not None:
+            return any(owner != ignore_owner for owner in poller.handlers)
+        return True
 
     def tg(self, token: str, api_base: str, **kw: Any) -> TelegramPoller:
         key = self.tg_key(token)
         poller = self.telegram.get(key)
         if poller is not None and poller.api_base != self._base(api_base):
-            raise BotApiError(409, "同一个 Bot Token 已在另一个群用不同的 TG API 地址运行，请统一 API 地址")
+            raise BotApiError(409, "同一个 Bot Token 已在别处用不同的 TG API 地址运行，请统一 API 地址")
         if poller is None:
             poller = self.telegram[key] = TelegramPoller(self, token, api_base, **kw)
         return poller
+
+    def tg_subscribe(self, owner: str, token: str, api_base: str, *, handler: TgHandler,
+                     offset_load: Callable[[], int], offset_save: Callable[[int], None],
+                     on_alert: Alert) -> TelegramPoller:
+        """按订阅者标识共享同一 Token 的 TelegramPoller，群 Bot 与个人渠道共用 Token 不触发 409。"""
+        key = self.tg_key(token)
+        poller = self.telegram.get(key)
+        if poller is not None and poller.api_base != self._base(api_base):
+            raise BotApiError(409, "同一个 Bot Token 已在别处用不同的 TG API 地址运行，请统一 API 地址")
+        if poller is None:
+            poller = self.telegram[key] = TelegramPoller(
+                self, token, api_base, handler=handler,
+                offset_load=offset_load, offset_save=offset_save, on_alert=on_alert,
+            )
+            poller.handlers.pop("default", None)
+            poller.alerts.pop("default", None)
+        poller.handlers[owner] = handler
+        poller.alerts[owner] = on_alert
+        return poller
+
+    async def tg_unsubscribe(self, owner: str, key: str) -> None:
+        poller = self.telegram.get(key)
+        if poller is None:
+            return
+        poller.handlers.pop(owner, None)
+        poller.alerts.pop(owner, None)
+        if not poller.handlers:
+            await self.release_tg(key)
 
     async def ob(self, *, ws_url: str = "", http_url: str = "", access_token: str = "", **kw: Any) -> OneBotLink:
         key = (ws_url or http_url).strip()
