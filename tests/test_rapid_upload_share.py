@@ -102,6 +102,27 @@ class ShareCreationTests(unittest.IsolatedAsyncioTestCase):
         manifest = self.decrypt(share)
         self.assertEqual(manifest["items"][0]["path"], "movie.mkv")
 
+    async def test_search_style_per_item_parent_id_across_directories(self):
+        """搜索结果场景：顶层 parent_id 停留在根目录 '0'，选中项各自携带真实子目录 parent_id。"""
+        items = [
+            {"id": self.e01.id, "name": self.e01.name, "is_dir": False, "parent_id": self.e01.parent_id},
+            {"id": self.movie.id, "name": self.movie.name, "is_dir": False, "parent_id": "0"},
+        ]
+        share = await self.create(items)
+        self.assertEqual(share["file_count"], 2)
+        self.assertEqual(share["skipped_count"], 0)
+        paths = sorted(i["path"] for i in self.decrypt(share)["items"])
+        self.assertEqual(paths, ["E01.mkv", "movie.mkv"])
+
+        # 若子目录文件被错误标成 parent_id="0"（修复前 115 搜索的缺陷），复核会明确跳过并拒绝
+        bad = await self.create(
+            [{"id": self.e01.id, "name": self.e01.name, "is_dir": False, "parent_id": "0"}],
+            expect=400,
+        )
+        self.assertIn("没有可分享的文件", bad["detail"])
+        self.assertEqual(bad["skipped"][0]["path"], "E01.mkv")
+        self.assertIn("找不到", bad["skipped"][0]["reason"])
+
     async def test_duplicates_and_conflicts(self):
         a = self.h.drive_a
         d = a.add_dir("0", "dups")

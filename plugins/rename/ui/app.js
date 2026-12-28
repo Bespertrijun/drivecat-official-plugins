@@ -45,6 +45,9 @@
         state.parentId = selected.id
         state.scopeMode = 'dir'
       } else {
+        if (selected.parent_id != null && selected.parent_id !== '') {
+          state.parentId = String(selected.parent_id)
+        }
         state.scopeMode = 'files'
         state.selectedFileIds = [selected.id]
       }

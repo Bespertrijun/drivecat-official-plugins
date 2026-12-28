@@ -195,6 +195,37 @@ test('file context opens rules and limits the preview to the selected file', () 
   assert.deepEqual(body.file_ids, ['file'])
 })
 
+test('file context prefers selected_file.parent_id over stale ctx.parent_id (e.g. search results)', () => {
+  const inSubdir = openPlugin({
+    drive_id: 7,
+    parent_id: '0',
+    selected_file: { id: 'file', is_dir: false, parent_id: 'sub_folder' },
+  })
+  assert.equal(inSubdir.previewBody().parent_id, 'sub_folder')
+
+  const inRootStr = openPlugin({
+    drive_id: 7,
+    parent_id: 'other_folder',
+    selected_file: { id: 'root_file', is_dir: false, parent_id: '0' },
+  })
+  assert.equal(inRootStr.previewBody().parent_id, '0')
+
+  const inRootNum = openPlugin({
+    drive_id: 7,
+    parent_id: 'other_folder',
+    selected_file: { id: 'root_file', is_dir: false, parent_id: 0 },
+  })
+  assert.equal(inRootNum.previewBody().parent_id, '0')
+
+  // 目录右键仍针对目录自身内容，不改成目录的 parent_id
+  const dirCtx = openPlugin({
+    drive_id: 7,
+    parent_id: '0',
+    selected_file: { id: 'target_dir', is_dir: true, parent_id: 'upper_dir' },
+  })
+  assert.equal(dirCtx.previewBody().parent_id, 'target_dir')
+})
+
 test('standalone entry still requires a selection', () => {
   const ui = openPlugin({ drive_id: 7, parent_id: 'root', selected_file: null })
   ui.app.goStep(2)
