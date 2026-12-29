@@ -448,7 +448,7 @@
     var post = findPost(pid)
     var title = post ? '#' + post.seq + ' ' + ((post.card || {}).title || '（无标题）') : '资源详情'
     dialog(esc(title),
-      '<div id="gd-info" class="hint">加载文件清单中…</div><div id="gd-tree" class="rf-tree"></div>' +
+      '<div id="gd-info" class="hint">加载文件清单中…</div><div id="gd-tree" class="tree rf-tree"></div>' +
       '<div class="row"><label class="row"><input type="checkbox" id="gd-all" checked> 全选</label>' +
       '<span class="hint" id="gd-count"></span></div><div id="gd-pick"></div>',
       '<button class="btn" data-g="detail-save-default">存到本群默认目录</button>' +
