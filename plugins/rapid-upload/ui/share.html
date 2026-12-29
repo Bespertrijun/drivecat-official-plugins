@@ -106,7 +106,25 @@
           <input type="checkbox" id="g-series">
           <span>连载：源目录有新文件时自动同步更新到群</span>
         </label>
-        <p class="hint hidden" id="g-series-hint">当前 DriveCat 版本不支持文件事件，连载只能在群组 Tab 里手动「同步更新」。升级 DriveCat 后可开启自动同步。</p>
+        <div id="g-series-opts" class="hidden" style="margin:6px 0 0 22px;padding-left:10px;border-left:2px solid var(--border, #ddd)">
+          <label class="check" id="g-auto-wrap" for="g-auto" style="margin-top:4px">
+            <input type="checkbox" id="g-auto">
+            <span>事件实时同步（通过 DriveCat 上传/转存时即时同步）</span>
+          </label>
+          <div class="check" id="g-poll-wrap" style="margin-top:6px;flex-wrap:wrap">
+            <label for="g-poll" style="display:flex;align-items:center;gap:6px;cursor:pointer">
+              <input type="checkbox" id="g-poll">
+              <span>定时同步（检查 115 外部变动）</span>
+            </label>
+            <select id="g-poll-interval" style="width:auto;min-width:110px">
+              <option value="3600">每 1 小时</option>
+              <option value="21600" selected>每 6 小时</option>
+              <option value="43200">每 12 小时</option>
+              <option value="86400">每 24 小时</option>
+            </select>
+          </div>
+        </div>
+        <p class="hint hidden" id="g-series-hint">当前 DriveCat 版本不支持文件事件与定时同步，连载只能在群组 Tab 里手动「同步更新」。升级 DriveCat 后可开启自动同步。</p>
 
         <p class="hint" style="margin-top:8px">资源卡片和文件清单用群密钥加密后发到 Relay，Relay 看不到内容。群友秒存时由本机在线应答 115 校验，需要保持 DriveCat 运行（也可以由其他保种成员代答）。</p>
         <div class="row end">

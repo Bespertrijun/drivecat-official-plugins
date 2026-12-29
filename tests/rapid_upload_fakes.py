@@ -52,6 +52,14 @@ class DriveAuthError(Exception):
     """与宿主同名：插件按类名识别凭证失效。"""
 
 
+class DriveRateLimitError(Exception):
+    """与宿主同名：插件按类名识别 115 频率限制（透传 HTTP 429）。"""
+
+
+class DriveListLimitError(RuntimeError):
+    """与宿主同名：插件按类名识别平铺安全上限短路。"""
+
+
 class DriveBusyError(TimeoutError):
     pass
 
@@ -115,6 +123,7 @@ class FakeDrive115:
         self.hash_calls: List[Tuple[str, int, int]] = []
         self.ensure_calls: List[Tuple[str, str]] = []
         self.auth_expired = False
+        self.rate_limited = False
         self.fail_list = False
         self.hash_error: Optional[BaseException] = None
         self.hash_delay = 0.0
@@ -164,10 +173,92 @@ class FakeDrive115:
         await asyncio.sleep(0)
         if self.auth_expired:
             raise DriveAuthError("115 cookie expired")
+        if self.rate_limited:
+            raise DriveRateLimitError("115 接口触发频率限制，请稍等几分钟再试")
         if self.fail_list:
             raise RuntimeError("list failed")
         return [FakeFile(n.id, n.name, n.size, n.is_dir, n.parent_id, n.content_hash, n.download_id)
                 for n in sorted(self.children(parent_id), key=lambda n: n.id)]
+
+    async def list_files_detail(self, parent_id: str = "0"):
+        await asyncio.sleep(0)
+        if self.auth_expired:
+            raise DriveAuthError("115 cookie expired")
+        if self.rate_limited:
+            raise DriveRateLimitError("115 接口触发频率限制，请稍等几分钟再试")
+        if self.fail_list:
+            raise RuntimeError("list failed")
+        pid = str(parent_id or "0")
+        if pid != "0":
+            node = self.nodes.get(pid)
+            if node is None or not node.is_dir:
+                raise RuntimeError(f"115 列举 cid={pid} 响应路径不匹配")
+            anc = self._ancestors_sync(pid)
+        else:
+            anc = []
+        files = [FakeFile(n.id, n.name, n.size, n.is_dir, n.parent_id, n.content_hash, n.download_id)
+                 for n in sorted(self.children(pid), key=lambda n: n.id)]
+        return stubs.ListDetailResult(files=files, ancestors=anc)
+
+    async def list_files_flat_detail(self, folder_id: str = "0", *, max_items: Optional[int] = None):
+        await asyncio.sleep(0)
+        if self.auth_expired:
+            raise DriveAuthError("115 cookie expired")
+        if self.rate_limited:
+            raise DriveRateLimitError("115 接口触发频率限制，请稍等几分钟再试")
+        if self.fail_list:
+            raise RuntimeError("list failed")
+        fid = str(folder_id or "0")
+        if fid != "0":
+            node = self.nodes.get(fid)
+            if node is None or not node.is_dir:
+                raise RuntimeError(f"115 平铺列举 cid={fid} 响应路径不匹配")
+            anc = self._ancestors_sync(fid)
+        else:
+            anc = []
+        cap = int(max_items) if max_items is not None and max_items > 0 else None
+        out: List[FakeFile] = []
+        queue = [fid]
+        seen = {fid}
+        while queue:
+            cur = queue.pop(0)
+            for n in sorted(self.children(cur), key=lambda x: x.id):
+                if n.is_dir:
+                    if n.id not in seen:
+                        seen.add(n.id)
+                        queue.append(n.id)
+                else:
+                    out.append(FakeFile(n.id, n.name, n.size, False, n.parent_id, n.content_hash, n.download_id))
+                    if cap is not None and len(out) > cap:
+                        raise DriveListLimitError(f"115 平铺列举 cid={fid} 超过安全上限 {cap}")
+        return stubs.ListDetailResult(files=out, ancestors=anc)
+
+    async def list_files_flat(self, folder_id: str = "0", *, max_items: Optional[int] = None):
+        return (await self.list_files_flat_detail(folder_id, max_items=max_items)).files
+
+    def _ancestors_sync(self, folder_id: str) -> List[Dict[str, str]]:
+        cid = str(folder_id)
+        if cid == "0":
+            return []
+        chain = []
+        seen = set()
+        while cid and cid != "0" and cid not in seen:
+            seen.add(cid)
+            node = self.nodes.get(cid)
+            if node is None:
+                return []
+            chain.append({"id": node.id, "name": node.name})
+            cid = str(node.parent_id or "0")
+        chain.reverse()
+        return chain
+
+    async def get_ancestors(self, folder_id: str):
+        await asyncio.sleep(0)
+        if self.auth_expired:
+            raise DriveAuthError("115 cookie expired")
+        if self.rate_limited:
+            raise DriveRateLimitError("115 接口触发频率限制，请稍等几分钟再试")
+        return self._ancestors_sync(folder_id)
 
     async def ensure_dir(self, parent_id: str, name: str) -> str:
         await asyncio.sleep(0)
@@ -268,7 +359,10 @@ OLD_PERMISSION_MAP = {
     "drive.download": ["download_file"],
 }
 NEW_PERMISSION_MAP = {
-    "drive.list": ["list_files", "resolve_path", "get_quota"],
+    "drive.list": [
+        "list_files", "list_files_detail", "list_files_flat", "list_files_flat_detail",
+        "resolve_path", "get_quota", "get_ancestors",
+    ],
     "drive.rename": ["rename"],
     "drive.upload": ["upload_file", "mkdir", "ensure_dir", "rapid_upload"],
     "drive.download": ["download_file", "hash_range"],

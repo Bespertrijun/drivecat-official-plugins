@@ -50,7 +50,9 @@ class StubContractTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("events", ctx.capabilities)
         self.assertIn("uninstall_purges_data", ctx.capabilities)
         self.assertIn("events.plugin_emit", ctx.capabilities)
-        self.assertEqual(len(stubs.HOST_CAPABILITIES), 24)
+        self.assertIn("drive.list_files_flat", ctx.capabilities)
+        self.assertIn("drive.list_files_detail", ctx.capabilities)
+        self.assertEqual(len(stubs.HOST_CAPABILITIES), 26)
         for perm in ("drive.move", "drive.status.read", "log.read", "task.read", "task.cancel", "task.retry",
                      "transfer.create", "sync.run", "watcher.toggle", "scheduler.control",
                      "plugin.read", "plugin.call", "plugin.manage"):
@@ -80,6 +82,17 @@ class StubContractTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(page.next_page_token, "2")
         self.assertEqual(await drive.get_ancestors("d1"), [{"id": "d1", "name": "动漫"}])
         self.assertEqual(await drive.get_ancestors("0"), [])
+        flat = await drive.list_files_flat("d1")
+        self.assertEqual(len(flat), 6)
+        self.assertTrue(all(not f.is_dir and f.parent_id == "d1" for f in flat))
+        detail = await drive.list_files_detail("d1")
+        self.assertEqual(len(detail.files), 6)
+        self.assertEqual(detail.ancestors, [{"id": "d1", "name": "动漫"}])
+        flat_detail = await drive.list_files_flat_detail("d1")
+        self.assertEqual(len(flat_detail.files), 6)
+        self.assertEqual(flat_detail.ancestors, [{"id": "d1", "name": "动漫"}])
+        with self.assertRaises(ValueError):
+            await drive.list_files_flat("")
         self.assertTrue(await drive.move("f10", "d1"))
         with self.assertRaises(PermissionError):
             await drive.delete("f1")

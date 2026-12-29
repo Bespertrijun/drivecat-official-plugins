@@ -12,6 +12,7 @@ from rapid_common import (
     hash_item_range,
     host_method,
     is_auth_error,
+    is_rate_limit_error,
     require_115_drive,
     scan_selection,
 )
@@ -322,11 +323,15 @@ class ShareService:
             files, empty_dirs, skipped = await scan_selection(
                 drive, parent_id, items, require_pickcode=True,
             )
+        except HostTooOld as exc:
+            raise UserError(exc.message) from None
         except UserError:
             raise
         except Exception as exc:
             if is_auth_error(exc):
                 raise UserError("115 登录已失效，请重新登录后再试") from None
+            if is_rate_limit_error(exc):
+                raise UserError(str(exc) or "115 接口触发频率限制，请稍等几分钟再试", 429) from None
             raise UserError(f"读取网盘目录失败：{exc}", 502) from None
         if not files:
             raise UserError("没有可分享的文件（目录为空，或文件缺少 SHA1 / pickcode）",

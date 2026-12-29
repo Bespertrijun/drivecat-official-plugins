@@ -78,7 +78,7 @@ class KickBody(BaseModel):
 class GroupSelectedItem(BaseModel):
     id: str = Field(min_length=1, max_length=200)
     name: str = Field(default="", max_length=1000)
-    is_dir: bool = False
+    is_dir: Optional[bool] = None
     parent_id: Optional[str] = Field(default=None, max_length=200)
 
 
@@ -90,6 +90,13 @@ class PublishBody(BaseModel):
     description: str = Field(default="", max_length=4000)
     tags: List[str] = Field(default_factory=list, max_length=16)
     is_series: bool = False
+    auto_sync: Optional[bool] = None
+    poll_interval: Optional[int] = None
+
+
+class SyncConfigBody(BaseModel):
+    auto_sync: Optional[bool] = None
+    poll_interval: Optional[int] = None
 
 
 class FromShareBody(BaseModel):
@@ -202,9 +209,10 @@ def build_group_routes(router: APIRouter, plugin: Any, guard: Callable[[Callable
         async def run():
             groups = svc()
             sync = getattr(groups, "sync", None)
-            # 右键「发布到群组」据此决定「连载自动同步」开关是否可用（旧宿主没有事件总线时置灰并提示升级）
+            # 右键「发布到群组」据此决定实时同步与定时平铺同步开关是否可用
             return {"groups": groups.list_groups(),
-                    "series_sync_supported": bool(sync is not None and getattr(sync, "supported", False))}
+                    "series_sync_supported": bool(sync is not None and getattr(sync, "supported", False)),
+                    "series_poll_supported": bool(sync is not None and getattr(sync, "poll_supported", False))}
         return await guard(run)
 
     @router.post("/groups")
@@ -511,7 +519,13 @@ def build_group_routes(router: APIRouter, plugin: Any, guard: Callable[[Callable
     @router.post("/groups/{gid}/posts/{pid}/seed/claim")
     async def claim_seed(gid: str, pid: str, body: ClaimSeedBody):
         # 在自己网盘里按 (size, sha1) 认领同款文件，成为这个资源的保种者
-        return await guard(lambda: known(gid).seed.claim(gid, pid, body.drive_id, body.folder_id))
+        async def run():
+            groups = known(gid)
+            res = await groups.seed.claim(gid, pid, body.drive_id, body.folder_id)
+            if isinstance(res, dict) and res.get("matched"):
+                groups.sync.set_seed_stopped(gid, pid, False)
+            return res
+        return await guard(run)
 
     @router.put("/groups/{gid}/posts/{pid}/seed/paused")
     async def pause_seed(gid: str, pid: str, paused: bool = Query(...)):
@@ -525,7 +539,9 @@ def build_group_routes(router: APIRouter, plugin: Any, guard: Callable[[Callable
     @router.delete("/groups/{gid}/posts/{pid}/seed")
     async def remove_seed(gid: str, pid: str):
         async def run():
-            known(gid).seed.remove(gid, pid)
+            groups = known(gid)
+            groups.seed.remove(gid, pid)
+            groups.sync.set_seed_stopped(gid, pid, True)
             return Response(status_code=204)
         return await guard(run)
 
@@ -545,6 +561,11 @@ def build_group_routes(router: APIRouter, plugin: Any, guard: Callable[[Callable
     @router.put("/groups/{gid}/posts/{pid}/auto-sync")
     async def set_auto_sync(gid: str, pid: str, enabled: bool = Query(...)):
         return await guard(lambda: known(gid).sync.set_auto_sync(gid, pid, enabled))
+
+    @router.put("/groups/{gid}/posts/{pid}/sync-config")
+    async def set_sync_config(gid: str, pid: str, body: SyncConfigBody):
+        return await guard(lambda: known(gid).sync.set_sync_config(
+            gid, pid, auto_sync=body.auto_sync, poll_interval=body.poll_interval))
 
     # ── 群告警（连载同步失败等，存在 cache.json 的 alerts 里） ──
 
@@ -573,7 +594,8 @@ def build_group_routes(router: APIRouter, plugin: Any, guard: Callable[[Callable
         return await guard(lambda: known(gid).publisher.publish(
             gid, drive_id=body.drive_id, parent_id=body.parent_id,
             items=[i.model_dump() for i in body.items], title=body.title,
-            description=body.description, tags=body.tags, is_series=body.is_series))
+            description=body.description, tags=body.tags, is_series=body.is_series,
+            auto_sync=body.auto_sync, poll_interval=body.poll_interval))
 
     @router.post("/groups/{gid}/posts/from-share")
     async def publish_from_share(gid: str, body: FromShareBody):

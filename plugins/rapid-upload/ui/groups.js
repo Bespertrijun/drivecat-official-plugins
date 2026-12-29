@@ -25,8 +25,24 @@
     groups: [], gid: null, view: 'posts', posts: [], keyword: '', hideSaved: false, author: '', onlineOnly: false,
     authors: null, pickers: {}, claimPickers: {}, trees: {}, defaultPicker: null, defaultPickerOpen: false,
     localBusy: false, localSeq: 0, localOpByGid: Object.create(null), alerts: null, info: null,
-    vseq: 0, pseq: 0, seriesSupported: false,
+    vseq: 0, pseq: 0, seriesSupported: false, pollSupported: false,
     dlgSeq: 0,   // P2-06：弹窗代次，dialog() / closeDialog() 每次递增
+    syncCfgSeq: 0, // P2-4：连载同步设置弹窗异步拉取序号，防止晚到响应覆盖新弹窗
+  }
+
+  var POLL_CHOICES = [
+    [3600, '每 1 小时'],
+    [21600, '每 6 小时'],
+    [43200, '每 12 小时'],
+    [86400, '每 24 小时'],
+  ]
+
+  function pollSelectHtml(id, selected, disabled) {
+    var curVal = Number(selected) || 21600
+    return '<select id="' + id + '" style="width:auto;min-width:110px"' + (disabled ? ' disabled' : '') + '>' +
+      POLL_CHOICES.map(function (c) {
+        return '<option value="' + c[0] + '"' + (c[0] === curVal ? ' selected' : '') + '>' + c[1] + '</option>'
+      }).join('') + '</select>'
   }
 
   // P2-05：与 rapid_group_crypto.py 协议校验完全一致的字符上限
@@ -206,6 +222,8 @@
     clearTimeout(timer)
     return api('GET', '/groups').then(function (res) {
       S.groups = arr(res, 'groups')
+      S.seriesSupported = !!(res && res.series_sync_supported)
+      S.pollSupported = !!(res && res.series_poll_supported)
       if (S.gid && !cur()) S.gid = null
       if (!S.gid && S.groups.length) S.gid = S.groups[0].group_id
       renderList()
@@ -317,7 +335,7 @@
       (saved ? '<button class="btn small" data-p="unmark">清除已存</button>' : '<button class="btn small" data-p="mark">标记已存</button>') +
       '<button class="btn small" data-p="report">' + (p.my_report ? '取消失效标记' : '标记失效') + '</button>' +
       (author && c.is_series ? '<button class="btn small" data-p="series-sync">同步更新</button>' +
-        '<button class="btn small" data-p="auto-sync">切换自动同步</button>' : '') +
+        '<button class="btn small" data-p="auto-sync">同步设置</button>' : '') +
       (author ? '<button class="btn small" data-p="edit">编辑</button><button class="btn small" data-p="files">更换文件</button>'
         : '<button class="btn small" data-p="claim">认领保种</button>') +
       (mine ? '<button class="btn small danger" data-p="delete">撤回</button>' : '')
@@ -668,8 +686,19 @@
   }
 
   function openPublish() {
+    var okHook = S.seriesSupported
+    var okPoll = S.pollSupported
+    var anyCap = okHook || okPoll
+    var seriesOpts = '<div id="gpub-series-opts" class="hidden" style="margin:6px 0 0 22px;padding-left:10px;border-left:2px solid var(--border, #ddd)">' +
+      check('gpub-auto', okHook ? '事件实时同步（DriveCat 上传/转存时即时同步）' : '事件实时同步（当前版本不支持文件事件）',
+        okHook, okHook ? '' : ' disabled') +
+      '<div class="row" style="margin-top:6px;flex-wrap:wrap">' +
+      '<label class="row"><input type="checkbox" id="gpub-poll"' + (okPoll ? ' checked' : ' disabled') + '> ' +
+      (okPoll ? '定时同步（检查 115 外部变动）' : '定时同步（当前版本不支持，请升级 DriveCat）') + '</label>' +
+      pollSelectHtml('gpub-poll-int', 21600, !okPoll) + '</div></div>'
     dialog('发布资源到本群', '<div id="gpub-pick"></div>' + cardFields('gpub', {}, false) +
-      check('gpub-series', '这是连载（之后新增文件可「同步更新」）', false),
+      check('gpub-series', '这是连载（之后新增文件可同步更新）', false) +
+      (anyCap ? seriesOpts : '<p class="hint" style="margin-top:4px">当前 DriveCat 版本不支持自动同步，发布后可手动「同步更新」。</p>'),
       '<button class="btn primary" data-g="publish-go">发布</button>')
     S.trees = { kind: 'publish', gid: S.gid, picker: RU.DirPicker($('#gpub-pick', root), { files: true }) }
   }
@@ -680,11 +709,84 @@
     var sel = pickedItems(p.picker)
     if (!sel) { dlgMsg('请选择网盘并勾选要发布的文件或目录', 'err'); return }
     var body = Object.assign({ drive_id: sel.drive_id, parent_id: sel.parent_id, items: sel.items }, cardBody('gpub'))
+    if (body.is_series) {
+      body.auto_sync = !!(S.seriesSupported && on('gpub-auto'))
+      body.poll_interval = (S.pollSupported && on('gpub-poll'))
+        ? Number((($('#gpub-poll-int', root) && $('#gpub-poll-int', root).value) || 21600)) : 0
+    }
     var t0 = ticket()
     var dt = dlgTicket()
     dlgMsg('正在扫描文件并发布，文件多时需要一会儿…')
     busy(btn, api('POST', gp('/posts', p.gid), body)).then(function (r) { return published(r, t0, dt) })
       .catch(function (err) { if (dlgLive(dt)) dlgMsg(err.message, 'err') })
+  }
+
+  // ── 作者：连载同步设置弹窗（事件实时同步 + 定时平铺同步两个独立开关） ──
+
+  function openSyncConfig(pid, btn) {
+    var t0 = ticket()
+    var seq = ++S.syncCfgSeq
+    var baseDlg = S.dlgSeq
+    var base = gp(pidPath(pid), t0.gid)
+    busy(btn, api('GET', base + '/sync')).then(function (st) {
+      if (!live(t0) || seq !== S.syncCfgSeq || S.dlgSeq !== baseDlg) return
+      st = st || {}
+      var okHook = !!st.supported
+      var okPoll = !!st.poll_supported
+      var hasSel = st.has_selection !== false
+      var canSave = hasSel && (okHook || okPoll)
+      var pollOn = okPoll && Number(st.poll_interval) > 0
+      var pollVal = Number(st.poll_interval) > 0 ? Number(st.poll_interval) : 21600
+      var notices = []
+      if (!hasSel) notices.push('<div class="notice">本连载缺少源目录记录（例如从普通分享复用发布），请先点「更换文件」选择源目录后再开启自动同步。</div>')
+      if (st.source_missing) notices.push('<div class="notice">源目录已不存在（可能被移动或删除），自动同步已暂停；请先点「同步更新」或「更换文件」。</div>')
+      if (st.sync_error) notices.push('<div class="notice">同步已暂停：' + esc(st.sync_error) + '</div>')
+      var hookHint = !okHook ? '当前 DriveCat 版本没有文件事件，请升级后使用'
+        : (st.watching ? '监听中（' + esc(count(st.watch_count)) + ' 项）' : (st.auto_sync ? '等待建立监听' : '已关闭'))
+      var pollMeta = []
+      if (st.last_poll_at) pollMeta.push('上次定检：' + RU.fmtTime(st.last_poll_at))
+      if (st.next_poll_at) pollMeta.push('下次预计：' + RU.fmtTime(st.next_poll_at))
+      var body = notices.join('') +
+        '<div style="margin:6px 0">' +
+        check('gsync-auto', '事件实时同步（通过 DriveCat 上传/转存时立即同步）', !!st.auto_sync && okHook && hasSel,
+          (okHook && hasSel) ? '' : ' disabled') +
+        '<p class="hint" style="margin:2px 0 8px 22px">' + hookHint + '</p>' +
+        '<div class="row" style="margin-top:8px;flex-wrap:wrap">' +
+        '<label class="row"><input type="checkbox" id="gsync-poll"' + (pollOn && hasSel ? ' checked' : '') +
+        ((okPoll && hasSel) ? '' : ' disabled') + '> 定时同步（115 平铺检查外部变动）</label>' +
+        pollSelectHtml('gsync-poll-int', pollVal, !(okPoll && hasSel && pollOn)) + '</div>' +
+        '<p class="hint" style="margin:2px 0 0 22px">' +
+        (!okPoll ? '当前 DriveCat 版本不支持定时平铺同步，请升级后使用'
+          : (pollMeta.length ? esc(pollMeta.join(' · ')) : '每轮以 115 平铺方式检查深层新增 / 删除 / 文件改名，不扫描空文件夹')) +
+        '</p></div>'
+      dialog('连载同步设置', body,
+        canSave ? '<button class="btn primary" data-g="sync-cfg-save">保存</button>' : '')
+      S.trees = { kind: 'sync-cfg', gid: t0.gid, pid: pid, okHook: okHook, okPoll: okPoll, hasSel: hasSel }
+    }).catch(function (err) {
+      if (live(t0) && seq === S.syncCfgSeq && S.dlgSeq === baseDlg) fail(err)
+    })
+  }
+
+  function saveSyncConfig(btn) {
+    var sc = S.trees
+    if (sc.kind !== 'sync-cfg' || sc.gid !== S.gid || !sc.hasSel) return
+    var body = {}
+    if (sc.okHook) body.auto_sync = on('gsync-auto')
+    if (sc.okPoll) {
+      body.poll_interval = on('gsync-poll')
+        ? Number((($('#gsync-poll-int', root) && $('#gsync-poll-int', root).value) || 21600)) : 0
+    }
+    if (!Object.keys(body).length) { dlgMsg('当前 DriveCat 版本暂不支持修改自动同步设置', 'warn'); return }
+    var t0 = ticket()
+    var dt = dlgTicket()
+    busy(btn, api('PUT', gp(pidPath(sc.pid, '/sync-config'), sc.gid), body)).then(function (st) {
+      if (dlgLive(dt)) closeDialog()
+      var parts = []
+      if (st && st.auto_sync) parts.push('实时同步')
+      if (st && Number(st.poll_interval) > 0) parts.push('定时同步')
+      DriveCat.toast(parts.length ? '同步设置已保存（已开启：' + parts.join(' + ') + '）' : '已关闭自动同步', 'success')
+      return refreshAfter(t0)
+    }).catch(function (err) { if (dlgLive(dt)) dlgMsg(err.message, 'err') })
   }
 
   function openFromShare() {
@@ -736,10 +838,7 @@
     if (act === 'series-sync') {
       job = api('POST', base + '/sync').then(function () { DriveCat.toast('已同步更新', 'success'); if (live(t0)) loadAlerts() })
     } else if (act === 'auto-sync') {
-      job = api('GET', base + '/sync').then(function (st) {
-        if (!st.auto_sync && !st.supported) throw new Error('当前 DriveCat 版本没有文件事件，连载只能手动「同步更新」，升级后可开启自动同步')
-        return api('PUT', base + '/auto-sync?enabled=' + (!st.auto_sync))
-      }).then(function (st) { DriveCat.toast(st.auto_sync ? '已开启自动同步' : '已关闭自动同步', 'success') })
+      return openSyncConfig(pid, btn)
     } else if (act === 'inc') job = api('POST', base + '/save-incremental', {}).then(started)
     else if (act === 'follow') {
       job = api('PUT', base + '/auto-follow?enabled=' + (!s.auto_follow)).then(function (r) {
@@ -1507,6 +1606,7 @@
     if (act === 'files-save' || act === 'files-rescan') return saveFiles(act === 'files-rescan', btn)
     if (act === 'publish') return openPublish()
     if (act === 'publish-go') return doPublish(btn)
+    if (act === 'sync-cfg-save') return saveSyncConfig(btn)
     if (act === 'publish-share') return openFromShare()
     if (act === 'from-share-go') return doFromShare(btn)
     if (act === 'kick-go') return doKick(btn)
@@ -1622,6 +1722,17 @@
     else if (id === 'gp-online') { S.onlineOnly = e.target.checked; fetchPosts(false) }
     else if (id === 'gs-remote') renderDefaultDir()
     else if (id === 'gd-all' && S.trees.kind === 'detail' && S.trees.tree) S.trees.tree.setAll(e.target.checked)
+    else if (id === 'gpub-series') {
+      var box = $('#gpub-series-opts', root)
+      if (box) box.classList.toggle('hidden', !e.target.checked)
+      DriveCat.resize()
+    } else if (id === 'gpub-poll') {
+      var sel = $('#gpub-poll-int', root)
+      if (sel) sel.disabled = !S.pollSupported || !e.target.checked
+    } else if (id === 'gsync-poll') {
+      var s2 = $('#gsync-poll-int', root)
+      if (s2) s2.disabled = !(S.trees.kind === 'sync-cfg' && S.trees.okPoll && S.trees.hasSel && e.target.checked)
+    }
   }
 
   // P0-05：切回群组页时重新核对默认 Relay，变了就清空建群口令（读取失败保持 fail closed，不更新记录）

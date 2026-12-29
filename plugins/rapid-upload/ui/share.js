@@ -68,8 +68,8 @@
       $('#form').classList.add('hidden')
       $('#result').classList.remove('hidden')
       $('#res-title').textContent = share.title
-      $('#res-meta').innerHTML = '<span>' + share.file_count + ' 个文件 · ' + RU.fmtSize(share.total_size) + '</span>' +
-        '<span>' + RU.fmtExpire(share.expire_at) + '</span><span>Relay：' + RU.esc(share.relay_url) + '</span>'
+      $('#res-meta').innerHTML = '<span>' + RU.esc(share.file_count) + ' 个文件 · ' + RU.esc(RU.fmtSize(share.total_size)) + '</span>' +
+        '<span>' + RU.esc(RU.fmtExpire(share.expire_at)) + '</span><span>Relay：' + RU.esc(share.relay_url) + '</span>'
       $('#res-link').value = share.link
       $('#res-code').value = share.compact_code
       $('#res-pwd').innerHTML = share.password ? '<span>提取码：<b class="mono">' + RU.esc(share.password) + '</b></span>' : ''
@@ -125,7 +125,7 @@
 
   var ROLE_TEXT = { owner: '群主', admin: '管理员', member: '成员' }
   var gstate = {
-    loaded: false, groups: [], seriesSupported: false, blocked: false, publishing: false,
+    loaded: false, groups: [], seriesSupported: false, pollSupported: false, blocked: false, publishing: false,
     body: null, order: [], results: {},
   }
 
@@ -178,14 +178,40 @@
     updatePublishBtn()
   }
 
+  var POLL_LABELS = { 3600: '每 1 小时', 21600: '每 6 小时', 43200: '每 12 小时', 86400: '每 24 小时' }
+
+  function updateSeriesOpts() {
+    var onSeries = !!$('#g-series').checked
+    var anyCap = gstate.seriesSupported || gstate.pollSupported
+    $('#g-series-opts').classList.toggle('hidden', !onSeries || !anyCap)
+    $('#g-poll-interval').disabled = !gstate.pollSupported || !$('#g-poll').checked
+    DriveCat.resize()
+  }
+
   function renderSeries() {
-    var ok = gstate.seriesSupported
-    $('#g-series-hint').classList.toggle('hidden', ok)
-    $('#g-series-wrap').classList.toggle('disabled', !ok)
-    // 旧宿主没有文件事件：仍可标记为连载，只是要在群组 Tab 里手动「同步更新」
-    $('#g-series-wrap span').textContent = ok
+    var okHook = gstate.seriesSupported
+    var okPoll = gstate.pollSupported
+    var anyCap = okHook || okPoll
+    $('#g-series-hint').classList.toggle('hidden', anyCap)
+    $('#g-series-wrap').classList.toggle('disabled', !anyCap)
+    // 旧宿主没有事件与平铺同步能力：仍可标记为连载，只是要在群组 Tab 里手动「同步更新」
+    $('#g-series-wrap span').textContent = anyCap
       ? '连载：源目录有新文件时自动同步更新到群'
       : '连载（当前版本只能手动同步更新）'
+    $('#g-auto').disabled = !okHook
+    $('#g-auto').checked = okHook
+    $('#g-auto-wrap').classList.toggle('disabled', !okHook)
+    $('#g-auto-wrap span').textContent = okHook
+      ? '事件实时同步（通过 DriveCat 上传/转存时即时同步）'
+      : '事件实时同步（当前版本不支持文件事件）'
+    $('#g-poll').disabled = !okPoll
+    $('#g-poll').checked = okPoll
+    $('#g-poll-wrap').classList.toggle('disabled', !okPoll)
+    $('#g-poll-wrap span').textContent = okPoll
+      ? '定时同步（检查 115 外部变动）'
+      : '定时同步（当前版本不支持，请升级 DriveCat）'
+    if (okPoll) $('#g-poll-interval').value = '21600'
+    updateSeriesOpts()
   }
 
   function loadGroups() {
@@ -193,6 +219,7 @@
     RU.api('GET', '/groups').then(function (res) {
       gstate.groups = Array.isArray(res.groups) ? res.groups : []
       gstate.seriesSupported = !!res.series_sync_supported
+      gstate.pollSupported = !!res.series_poll_supported
       renderGroups()
       renderSeries()
     }).catch(function (err) {
@@ -259,7 +286,12 @@
     var meta = []
     if (fc && fc.file_count != null) meta.push(fc.file_count + ' 个文件')
     if (fc && fc.total_size != null) meta.push(RU.fmtSize(fc.total_size))
-    if (gstate.body.is_series) meta.push(gstate.seriesSupported ? '连载 · 自动同步' : '连载 · 手动同步')
+    if (gstate.body.is_series) {
+      var parts = []
+      if (gstate.body.auto_sync) parts.push('实时同步')
+      if (gstate.body.poll_interval > 0) parts.push((POLL_LABELS[gstate.body.poll_interval] || '定时') + '同步')
+      meta.push('连载 · ' + (parts.length ? parts.join(' + ') : '手动同步'))
+    }
     $('#g-res-meta').innerHTML = meta.map(function (m) { return '<span>' + RU.esc(m) + '</span>' }).join('')
 
     $('#g-res-list').innerHTML = all.map(function (x) {
@@ -297,10 +329,13 @@
   $('#mode-link').addEventListener('click', function () { setMode('link') })
   $('#mode-group').addEventListener('click', function () { setMode('group') })
   $('#group-list').addEventListener('change', updatePublishBtn)
+  $('#g-series').addEventListener('change', updateSeriesOpts)
+  $('#g-poll').addEventListener('change', updateSeriesOpts)
 
   $('#g-publish').addEventListener('click', function () {
     var gids = picked()
     if (!gids.length || !state.items.length) return
+    var isSeries = !!$('#g-series').checked
     gstate.body = {
       drive_id: state.driveId,
       parent_id: state.parentId,
@@ -308,7 +343,12 @@
       title: $('#g-title').value.trim(),
       description: $('#g-desc').value,
       tags: parseTags($('#g-tags').value),
-      is_series: !!$('#g-series').checked,
+      is_series: isSeries,
+    }
+    if (isSeries) {
+      gstate.body.auto_sync = !!(gstate.seriesSupported && $('#g-auto').checked)
+      gstate.body.poll_interval = (gstate.pollSupported && $('#g-poll').checked)
+        ? Number($('#g-poll-interval').value || 21600) : 0
     }
     gstate.order = []
     gstate.results = {}

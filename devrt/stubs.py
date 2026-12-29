@@ -52,7 +52,7 @@ HOST_API_VERSION = 3
 
 HOST_CAPABILITIES = frozenset({
     "public_router", "events", "context_revocation",
-    "drive.list_files_page", "drive.search_files", "drive.get_ancestors", "drive.move",
+    "drive.list_files_page", "drive.list_files_detail", "drive.list_files_flat", "drive.search_files", "drive.get_ancestors", "drive.move",
     "drives.health", "drives.daily_quota", "balance_rules.list", "logs.query",
     "tasks.progress", "tasks.activity", "tasks.cancel", "tasks.retry", "transfer.create",
     "sync.rules", "watcher.rules", "scheduler.jobs", "uninstall_purges_data",
@@ -183,13 +183,28 @@ class ListResult:
         self.next_page_token = next_page_token
 
 
+class ListDetailResult(ListResult):
+    """list_files_detail / list_files_flat_detail 的返回：files + ancestors。"""
+
+    def __init__(
+        self,
+        files: List[FileInfo],
+        ancestors: Optional[List[Dict[str, str]]] = None,
+        next_page_token: Optional[str] = None,
+    ):
+        super().__init__(files=files, next_page_token=next_page_token)
+        self.ancestors = list(ancestors) if ancestors is not None else []
+
+
 # ── DriveProxy（与宿主一致：按权限暴露方法，context 吊销后一律 PermissionError） ──
 
 
 class DriveProxy:
     PERMISSION_MAP: Dict[str, List[str]] = {
         "drive.list": [
-            "list_files", "list_files_page", "search_files", "get_ancestors", "resolve_path", "get_quota",
+            "list_files", "list_files_page", "list_files_detail",
+            "list_files_flat", "list_files_flat_detail",
+            "search_files", "get_ancestors", "resolve_path", "get_quota",
         ],
         "drive.rename": ["rename"],
         "drive.move": ["move"],

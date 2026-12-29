@@ -101,7 +101,8 @@ class ReceiveFlowTests(E2EBase):
         self.assertIn("提取码错误", wrong["detail"])
         preview = await self.h.call("b", "POST", "/receive/preview", {"text": link, "password": " pw12 "})
         self.assertEqual(preview["file_count"], 7)
-        self.assertEqual(preview["empty_dirs"], ["Show/Extras"])
+        # 新宿主平铺扫描忽略深层纯空子目录（旧宿主递归模式由下方独立用例覆盖空目录还原）
+        self.assertEqual(preview["empty_dirs"], [])
         self.assertEqual(preview["relay_host"], self.h.relay.url.split("//")[1])
         self.assertTrue(preview["online"])
         self.assertNotIn("auth_token", preview)
@@ -118,7 +119,6 @@ class ReceiveFlowTests(E2EBase):
         tree = self.h.drive_b.tree(self.inbox)
         self.assertEqual(tree["Show/Season 1/E01.mkv"], sha1_hex(self.blobs["random"]))
         self.assertEqual(tree["movie.mkv"], sha1_hex(self.blobs["direct"]))
-        self.assertIsNone(tree["Show/Extras"])
         self.assertNotIn("Show/Season 1/ghost.bin", tree)
 
         # 只有随机区间走了 Relay；整文件 / 直秒不打扰 A
@@ -136,6 +136,20 @@ class ReceiveFlowTests(E2EBase):
         self.assertEqual(st.pop("Show/Season 1/ghost.bin"), "unavailable")
         self.assertEqual(set(st.values()), {"skipped"})
         self.assertEqual(len(self.h.drive_b.calls) - calls, 1)  # 只有 ghost.bin 真的问了 115
+
+    async def test_old_host_recursive_share_preserves_and_restores_empty_dirs(self):
+        """旧宿主缺少 list_files_flat* 回退递归模式时，分享端保留空目录且接收端完整建出。"""
+        self.default_policies()
+        self.h.contexts["a"]._permission_map = {
+            "drive.list": ["list_files", "resolve_path", "get_quota", "get_ancestors"],
+            "drive.download": ["download_file", "hash_range"],
+        }
+        share = await self.share()
+        preview = await self.h.call("b", "POST", "/receive/preview", {"text": share["link"]})
+        self.assertEqual(preview["empty_dirs"], ["Show/Extras"])
+        task = await self.receive(share["link"])
+        self.assertEqual(task["status"], "done", task)
+        self.assertIsNone(self.h.drive_b.tree(self.inbox)["Show/Extras"])
 
     async def test_selection_compact_code_and_listing(self):
         self.default_policies()

@@ -138,7 +138,20 @@ function route (method, path, body) {
     return { matched: 2, total: 3, seeding: x ? x.files : 2, paused: !!(x && x.paused), revision: 1 }
   }
   if (/^\/groups\/gA1\/posts\/\w+\/sync$/.test(path)) {
-    return method === 'GET' ? { supported: false, is_series: true, auto_sync: false, source_missing: false, sync_error: '' } : { ok: true }
+    return method === 'GET' ? Object.assign(
+      { supported: false, poll_supported: false, is_series: true, has_selection: true,
+        auto_sync: false, poll_interval: 0, last_poll_at: null, next_poll_at: null,
+        source_missing: false, sync_error: '' },
+      state.syncStatus || {},
+    ) : { ok: true }
+  }
+  if (/^\/groups\/gA1\/posts\/\w+\/sync-config$/.test(path) && method === 'PUT') {
+    state.syncStatus = Object.assign(state.syncStatus || {}, body)
+    return Object.assign(
+      { supported: true, poll_supported: true, is_series: true, has_selection: true,
+        auto_sync: false, poll_interval: 0, source_missing: false, sync_error: '' },
+      state.syncStatus,
+    )
   }
   // 资源详情（GET /posts/{pid}）→ items / empty_dirs；勾选秒存；作者编辑卡片 / 换文件；复用已有分享发布
   const pd = path.match(/^\/groups\/gA1\/posts\/(\w+)$/)
@@ -187,7 +200,13 @@ function route (method, path, body) {
     return { imported: 1, skipped: 0, identity_reset: 0, verified: 0,
       results: [{ group_id: 'gA1', name: '影视群', key_warning: '密钥指纹不一致 ' + XSS }] }
   }
-  if (path === '/groups' && method === 'GET') return { groups: state.groups, series_sync_supported: false }
+  if (path === '/groups' && method === 'GET') {
+    return {
+      groups: state.groups,
+      series_sync_supported: !!state.seriesSyncSupported,
+      series_poll_supported: !!state.seriesPollSupported,
+    }
+  }
   // rapid_group_posts.publish → {post_id, seq, card: {...}, skipped, evicted_post_ids}
   const pub = path.match(/^\/groups\/(\w+)\/posts$/)
   if (pub && method === 'POST') {
@@ -674,10 +693,30 @@ async function open (page) {
   await click('[data-post="p2"] [data-p=series-sync]')
   await until(`document.querySelector('[data-post="p2"] [data-p=series-sync]') && !document.querySelector('[data-post="p2"] [data-p=series-sync]').disabled`, 'series sync')
   assert(lastCall('POST', '/groups/gA1/posts/p2/sync'))
+  // 旧宿主（Hook 与定时均不支持）：点「同步设置」弹出提示且不展示保存按钮，绝不发 PUT
   await click('[data-post="p2"] [data-p=auto-sync]')
-  await new Promise(r => setTimeout(r, 400))
+  await until(`document.querySelector('#gsync-auto') && document.querySelector('#gsync-poll')`, 'sync cfg dlg old')
   assert(lastCall('GET', '/groups/gA1/posts/p2/sync'))
-  assert.equal(lastCall('PUT', '/groups/gA1/posts/p2/auto-sync'), undefined)   // 旧宿主：不发开启请求
+  assert.equal(await evaluate(`document.querySelector('#gsync-auto').disabled`), true)
+  assert.equal(await evaluate(`document.querySelector('#gsync-poll').disabled`), true)
+  assert.equal(await evaluate(`!document.querySelector('[data-g=sync-cfg-save]')`), true)
+  assert.equal(lastCall('PUT', '/groups/gA1/posts/p2/sync-config'), undefined)
+  await click('[data-g=dlg-close]')
+  await until(`document.querySelector('#g-dlg').classList.contains('hidden')`, 'sync cfg close old')
+
+  // 新宿主（支持实时 + 定时）：独立打开定时 12h 并关闭实时同步
+  state.syncStatus = { supported: true, poll_supported: true, auto_sync: true, poll_interval: 21600, has_selection: true }
+  await click('[data-post="p2"] [data-p=auto-sync]')
+  await until(`document.querySelector('[data-g=sync-cfg-save]')`, 'sync cfg dlg new')
+  assert.equal(await evaluate(`document.querySelector('#gsync-auto').checked`), true)
+  assert.equal(await evaluate(`document.querySelector('#gsync-poll').checked`), true)
+  assert.equal(await evaluate(`document.querySelector('#gsync-poll-int').value`), '21600')
+  await setCheck('#gsync-auto', false)
+  await setSelect('#gsync-poll-int', '43200')
+  await click('[data-g=sync-cfg-save]')
+  await until(`document.querySelector('#g-dlg').classList.contains('hidden')`, 'sync cfg saved')
+  assert.deepEqual(lastCall('PUT', '/groups/gA1/posts/p2/sync-config').body, { auto_sync: false, poll_interval: 43200 })
+  state.syncStatus = null
 
   await click('#g-views [data-view=seeds]')
   await until(`document.querySelector('#g-seeds [data-seed="p1"]')`, 'my seeds')

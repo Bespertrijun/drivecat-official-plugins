@@ -11,7 +11,11 @@ import itertools
 import time
 from typing import List, Optional
 
-from devrt.stubs import FileInfo, ListResult
+from devrt.stubs import FileInfo, ListDetailResult, ListResult
+
+
+class DriveListLimitError(RuntimeError):
+    """与宿主 DriveListLimitError 同名：供插件按类名识别平铺上限短路。"""
 
 
 # ── 默认文件列表 ──
@@ -108,6 +112,51 @@ class MockDrive:
     async def list_files(self, parent_id: str = "0") -> List[FileInfo]:
         """列出指定目录下的文件和文件夹。"""
         return [_copy(f) for f in self._children(parent_id)]
+
+    async def list_files_detail(self, parent_id: str = "0") -> ListDetailResult:
+        """列出指定目录下的文件和文件夹，并返回该目录的完整祖先链（不含根目录 0）。"""
+        pid = str(parent_id).strip() if parent_id is not None else ""
+        if not pid:
+            raise ValueError("115 列举缺少目录 ID")
+        anc = [] if pid == "0" else await self.get_ancestors(pid)
+        return ListDetailResult(files=[_copy(f) for f in self._children(pid)], ancestors=anc)
+
+    async def list_files_flat_detail(
+        self, folder_id: str = "0", *, max_items: Optional[int] = None,
+    ) -> ListDetailResult:
+        """递归平铺列出目录及所有子孙目录下的文件，并返回该目录的完整祖先链。"""
+        fid = str(folder_id).strip() if folder_id is not None else ""
+        if not fid:
+            raise ValueError("115 平铺列举缺少目录 ID")
+        if fid != "0":
+            root = self._get(fid)
+            if root is None or not root.is_dir:
+                raise LookupError(f"目录不存在: {fid}")
+            anc = await self.get_ancestors(fid)
+        else:
+            anc = []
+        cap = int(max_items) if max_items is not None and max_items > 0 else None
+        out: List[FileInfo] = []
+        queue = [fid]
+        seen = {fid}
+        while queue:
+            cur = queue.pop(0)
+            for item in self._children(cur):
+                if item.is_dir:
+                    if item.id not in seen:
+                        seen.add(item.id)
+                        queue.append(item.id)
+                else:
+                    out.append(_copy(item))
+                    if cap is not None and len(out) > cap:
+                        raise DriveListLimitError(f"平铺列举文件数超过安全上限 {cap}")
+        return ListDetailResult(files=out, ancestors=anc)
+
+    async def list_files_flat(
+        self, folder_id: str = "0", *, max_items: Optional[int] = None,
+    ) -> List[FileInfo]:
+        """递归平铺列出目录及所有子孙目录下的文件（不含目录，保留各自直属 parent_id）。"""
+        return (await self.list_files_flat_detail(folder_id, max_items=max_items)).files
 
     async def list_files_page(
         self,

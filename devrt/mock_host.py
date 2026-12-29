@@ -425,6 +425,8 @@ class MockHost:
         task_id = next(self._transfer_seq)
         self.activity.append(self._item(f"transfer-{task_id}", "transfer", info.name, source_path, target_path,
                                         "pending", _now(), origin_type="plugin"))
+        raw_sha = info.content_hash.strip().lower() if isinstance(info.content_hash, str) else ""
+        sha = raw_sha if (len(raw_sha) == 40 and all(c in "0123456789abcdef" for c in raw_sha)) else None
         self._publish_later("after_transfer", {"task_id": task_id, "filename": info.name,
                                                "source_drive_id": int(source_drive_id),
                                                "target_drive_id": int(target_drive_id),
@@ -433,10 +435,10 @@ class MockHost:
                                                "file_size": info.size,
                                                "origin_type": "plugin",
                                                "origin_label": label,
-                                               "result_file_id": f"sim-{task_id}",
-                                               "result_parent_id": "0",
-                                               "result_content_hash": info.content_hash,
-                                               "result_download_id": info.download_id})
+                                               "result_file_id": None,
+                                               "result_parent_id": None,
+                                               "result_content_hash": sha,
+                                               "result_download_id": None})
         return {"id": f"transfer-{task_id}", "task_id": task_id, "status": "pending", "filename": info.name,
                 "file_size": info.size, "source_path": source_path, "target_path": target_path.rstrip("/") or "/",
                 "origin_label": label}

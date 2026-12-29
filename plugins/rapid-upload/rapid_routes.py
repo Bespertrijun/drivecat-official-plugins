@@ -11,7 +11,7 @@ from fastapi import APIRouter, Depends, Query
 from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel, Field
 
-from rapid_common import HostTooOld, UserError, host_method, is_auth_error, scan_selection
+from rapid_common import HostTooOld, UserError, host_method, is_auth_error, is_rate_limit_error, scan_selection
 from rapid_codec import code_path_error, format_code
 from rapid_netguard import RelayAddressError, normalize_relay_url, same_origin
 from rapid_relay import RelayClient, RelayError, describe_relay_error, session_for
@@ -253,6 +253,8 @@ def build_router(plugin: Any) -> APIRouter:
             except Exception as exc:  # noqa: BLE001
                 if is_auth_error(exc):
                     raise UserError("115 登录已失效，请先在 DriveCat 重新登录", 401) from None
+                if is_rate_limit_error(exc):
+                    raise UserError(str(exc) or "115 接口触发频率限制，请稍等几分钟再试", 429) from None
                 raise UserError(f"读取目录失败：{exc}", 502) from None
             items = [
                 {"id": str(f.id), "name": f.name, "is_dir": bool(f.is_dir), "size": f.size or 0}
@@ -353,6 +355,8 @@ def build_router(plugin: Any) -> APIRouter:
             except Exception as exc:  # noqa: BLE001
                 if is_auth_error(exc):
                     raise UserError("115 登录已失效，请先在 DriveCat 重新登录", 401) from None
+                if is_rate_limit_error(exc):
+                    raise UserError(str(exc) or "115 接口触发频率限制，请稍等几分钟再试", 429) from None
                 raise UserError(f"读取目录失败：{exc}", 502) from None
             lines: List[str] = []
             total_size = 0

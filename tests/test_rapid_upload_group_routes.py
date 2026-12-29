@@ -84,7 +84,7 @@ class GroupRouteTests(unittest.IsolatedAsyncioTestCase):
         paths = {r.path for r in router.routes}
         for path in ("/group-seeds", "/groups/{gid}/posts/{pid}/seed/claim", "/groups/{gid}/posts/{pid}/seed/paused",
                      "/groups/{gid}/posts/{pid}/seed", "/groups/{gid}/posts/{pid}/sync",
-                     "/groups/{gid}/posts/{pid}/auto-sync", "/groups/{gid}/alerts"):
+                     "/groups/{gid}/posts/{pid}/auto-sync", "/groups/{gid}/posts/{pid}/sync-config", "/groups/{gid}/alerts"):
             self.assertIn(path, paths)
         async with self.client() as c:
             for method, url in [("GET", f"{BASE}/group-seeds"), ("GET", f"{BASE}/groups/{self.gid}/alerts"),
@@ -152,6 +152,101 @@ class GroupRouteTests(unittest.IsolatedAsyncioTestCase):
             resp = await c.delete(self.post_url("/seed", pid=other), headers=HEADERS)
             self.assertEqual(resp.status_code, 204)
 
+    async def test_part_c_seed_claim_uses_flat_listing_enforces_115_limit_and_429(self):
+        """P1-4 / P1-5：认领保种优先平铺（1 请求记真实直属 parent_id）、超 5 万直接报超限不回退递归、校验 115 盘并透传 429。"""
+        from unittest import mock
+        import copy
+        from rapid_upload_fakes import DriveListLimitError, DriveRateLimitError, sha1_hex
+
+        drive = self.ctx._drives[1]
+        root = drive.add_dir("0", "ClaimRoot")
+        sub1 = drive.add_dir(root, "S01")
+        sub2 = drive.add_dir(root, "S02")
+        for i in range(15):
+            drive.add_dir(root, f"Empty{i}")
+        f1 = drive.add_file(sub1, "ep1.mkv", b"claim-file-one")
+        f2 = drive.add_file(sub2, "ep2.mkv", b"claim-file-two")
+
+        manifest = {
+            "v": 1, "title": "ClaimTarget", "created_at": 1700000000,
+            "items": [
+                {"id": "1", "path": "Show/S01/ep1.mkv", "size": f1.size, "sha1": sha1_hex(b"claim-file-one"), "preid": ""},
+                {"id": "2", "path": "Show/S02/ep2.mkv", "size": f2.size, "sha1": sha1_hex(b"claim-file-two"), "preid": ""},
+            ],
+            "empty_dirs": [],
+        }
+        self.svc.load_manifest = mock.AsyncMock(return_value=({"revision": 1}, manifest))
+
+        flat_calls = [0]
+        captured_max_items = []
+        list_calls = [0]
+        orig_flat = drive.list_files_flat
+        orig_list = drive.list_files
+
+        async def count_flat(*args, **kwargs):
+            flat_calls[0] += 1
+            captured_max_items.append(kwargs.get("max_items"))
+            return await orig_flat(*args, **kwargs)
+
+        async def count_list(*args, **kwargs):
+            list_calls[0] += 1
+            return await orig_list(*args, **kwargs)
+
+        drive.list_files_flat = count_flat
+        drive.list_files = count_list
+
+        async with self.client() as c:
+            # 1) 正常平铺认领：仅 1 次 list_files_flat（明确传入 max_items=50000），0 次 list_files，记录真实直属 parent_id
+            r_ok = await c.post(self.post_url("/seed/claim"), json={"drive_id": 1, "folder_id": root}, headers=HEADERS)
+            self.assertEqual(r_ok.status_code, 200, r_ok.text)
+            self.assertEqual(r_ok.json()["matched"], 2)
+            self.assertEqual(flat_calls[0], 1)
+            self.assertEqual(captured_max_items, [50000])
+            self.assertEqual(list_calls[0], 0)
+            seed_snapshot = copy.deepcopy(self.svc.seed.get(self.gid, self.pid))
+            seed_items = seed_snapshot["items"]
+            self.assertEqual(seed_items["1"]["parent_id"], sub1)
+            self.assertEqual(seed_items["2"]["parent_id"], sub2)
+
+            # 2) 平铺命中 5 万上限（DriveListLimitError）→ 直接 400 超限，绝不回退 list_files 递归白扫，映射不变
+            async def over_limit(*args, **kwargs):
+                raise DriveListLimitError("115 平铺列举文件总数超过安全上限")
+
+            drive.list_files_flat = over_limit
+            r_lim = await c.post(self.post_url("/seed/claim"), json={"drive_id": 1, "folder_id": root}, headers=HEADERS)
+            self.assertEqual(r_lim.status_code, 400)
+            self.assertIn("50000", r_lim.json()["detail"])
+            self.assertEqual(list_calls[0], 0)
+            self.assertEqual(self.svc.seed.get(self.gid, self.pid), seed_snapshot)
+
+            # 3) 429 限流透传且不落盘半截结果（已有映射保持完全一致；未认领帖子保持 None）
+            async def rate_err(*args, **kwargs):
+                raise DriveRateLimitError("115 接口触发频率限制，请稍等几分钟再试")
+
+            drive.list_files_flat = rate_err
+            r_429 = await c.post(self.post_url("/seed/claim"), json={"drive_id": 1, "folder_id": root}, headers=HEADERS)
+            self.assertEqual(r_429.status_code, 429)
+            self.assertEqual(self.svc.seed.get(self.gid, self.pid), seed_snapshot)
+
+            self.svc.seed.remove(self.gid, self.pid)
+            r_429_empty = await c.post(self.post_url("/seed/claim"), json={"drive_id": 1, "folder_id": root}, headers=HEADERS)
+            self.assertEqual(r_429_empty.status_code, 429)
+            self.assertIsNone(self.svc.seed.get(self.gid, self.pid))
+
+            # 4) SeedManager._source_missing 遭遇 429 限流时保守返回 False，绝不误摘健康保种
+            drive.list_files = rate_err
+            missing = await self.svc.seed._source_missing(self.gid, self.pid, "1", seed_items["1"])
+            self.assertFalse(missing)
+
+            # 5) 非 115 网盘拒绝认领
+            self.ctx._types[1] = "google"
+            try:
+                r_gd = await c.post(self.post_url("/seed/claim"), json={"drive_id": 1, "folder_id": root}, headers=HEADERS)
+                self.assertEqual(r_gd.status_code, 400)
+                self.assertIn("115", r_gd.json()["detail"])
+            finally:
+                self.ctx._types.pop(1, None)
+
     # ── 连载同步 ──
 
     async def test_sync_requires_local_publish_record(self):
@@ -189,6 +284,123 @@ class GroupRouteTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(resp.status_code, 409)
                 local = self.svc.gstore.load_post_file(self.gid, "series", self.pid)
                 self.assertIs(local["auto_sync"], False)
+
+    async def test_sync_config_route_atomic_validation_and_capabilities(self):
+        # 无 selection 时开启定时 → 409
+        self.save_series(auto_sync=False, poll_interval=0, selection=[])
+        self.svc.sync.poll_supported = True
+        async with self.client() as c:
+            r_nosel = await c.put(self.post_url("/sync-config"), json={"poll_interval": 21600}, headers=HEADERS)
+            self.assertEqual(r_nosel.status_code, 409)
+
+        self.save_series(auto_sync=False, poll_interval=0,
+                         selection=[{"id": "200", "name": "Show", "is_dir": True, "parent_id": "100"}])
+        async with self.client() as c:
+            g_resp = await c.get(f"{BASE}/groups", headers=HEADERS)
+            self.assertEqual(g_resp.status_code, 200)
+            self.assertIn("series_poll_supported", g_resp.json())
+
+            # 空请求体 → 400
+            r_empty = await c.put(self.post_url("/sync-config"), json={}, headers=HEADERS)
+            self.assertEqual(r_empty.status_code, 400)
+
+            # 非法周期 → 400
+            r_bad = await c.put(self.post_url("/sync-config"), json={"poll_interval": 123}, headers=HEADERS)
+            self.assertEqual(r_bad.status_code, 400)
+
+            # 模拟宿主支持定时平铺同步但不支持事件总线：同时传 auto_sync=True 与 poll_interval=21600 必须原子拒绝（不半提交）
+            self.svc.sync.supported = False
+            self.svc.sync.poll_supported = True
+            r_atomic = await c.put(
+                self.post_url("/sync-config"),
+                json={"auto_sync": True, "poll_interval": 21600},
+                headers=HEADERS,
+            )
+            self.assertEqual(r_atomic.status_code, 409)
+            local = self.svc.gstore.load_post_file(self.gid, "series", self.pid)
+            self.assertEqual(local.get("poll_interval", 0), 0)
+            self.assertIs(local["auto_sync"], False)
+
+            # 单独开启定时 6 小时 → 成功
+            r_poll = await c.put(self.post_url("/sync-config"), json={"poll_interval": 21600}, headers=HEADERS)
+            self.assertEqual(r_poll.status_code, 200)
+            st = r_poll.json()
+            self.assertEqual(st["poll_interval"], 21600)
+            self.assertIs(st["poll_supported"], True)
+            self.assertIs(st["auto_sync"], False)
+            self.assertIsNotNone(st["next_poll_at"])
+
+            # 关闭定时 → 成功
+            r_off = await c.put(self.post_url("/sync-config"), json={"poll_interval": 0}, headers=HEADERS)
+            self.assertEqual(r_off.status_code, 200)
+            self.assertEqual(r_off.json()["poll_interval"], 0)
+            self.assertIsNone(r_off.json()["next_poll_at"])
+
+            # 宿主不支持定时 → 开启 409
+            self.svc.sync.poll_supported = False
+            r_old = await c.put(self.post_url("/sync-config"), json={"poll_interval": 3600}, headers=HEADERS)
+            self.assertEqual(r_old.status_code, 409)
+
+    async def test_legacy_auto_sync_route_rejects_from_share_and_non_series(self):
+        """P2-1：旧 /auto-sync?enabled=true 必须拒绝 from-share（空 selection）与非连载资源，不改磁盘状态。"""
+        self.svc.sync.supported = True
+        # 1) from-share（selection 为空）
+        self.save_series(is_series=True, auto_sync=False, selection=[], from_share=True)
+        async with self.client() as c:
+            r1 = await c.put(self.post_url("/auto-sync"), params={"enabled": "true"}, headers=HEADERS)
+            self.assertEqual(r1.status_code, 409)
+            local = self.svc.gstore.load_post_file(self.gid, "series", self.pid)
+            self.assertIs(local["auto_sync"], False)
+
+            # 2) 非连载帖子
+            self.save_series(
+                is_series=False, auto_sync=False,
+                selection=[{"id": "200", "name": "Show", "is_dir": True, "parent_id": "0"}],
+            )
+            r2 = await c.put(self.post_url("/auto-sync"), params={"enabled": "true"}, headers=HEADERS)
+            self.assertEqual(r2.status_code, 409)
+            local2 = self.svc.gstore.load_post_file(self.gid, "series", self.pid)
+            self.assertIs(local2["auto_sync"], False)
+
+    async def test_publish_route_omitted_is_dir_persists_scanned_dir_type(self):
+        """P1-6：通过真实发布路由省略目录的 is_dir 时，落盘 selection 必须持久化真实扫描结果 is_dir=True。"""
+        from unittest import mock
+
+        self.svc.groups[self.gid]["key_b64u"] = base64.urlsafe_b64encode(os.urandom(16)).rstrip(b"=").decode()
+        drive = self.ctx._drives[1]
+        show_id = drive.add_dir("0", "ShowDir")
+        drive.add_file(show_id, "E01.mkv", b"route-omitted-isdir-payload")
+
+        fake_client = types.SimpleNamespace(
+            create_post=mock.AsyncMock(side_effect=lambda gid, body: {"post_id": body["post_id"], "seq": 1}),
+        )
+        self.svc.client = mock.AsyncMock(return_value=fake_client)
+        self.svc.sync.supported = False
+        self.svc.sync.poll_supported = True
+        async with self.client() as c:
+            resp = await c.post(
+                f"{BASE}/groups/{self.gid}/posts",
+                headers=HEADERS,
+                json={
+                    "drive_id": 1,
+                    "parent_id": "0",
+                    "items": [{"id": show_id, "name": "ShowDir"}],   # 刻意省略 is_dir
+                    "title": "OmittedIsDir",
+                    "is_series": True,
+                    "poll_interval": 3600,
+                },
+            )
+            self.assertEqual(resp.status_code, 200, resp.text)
+            pid = resp.json()["post_id"]
+            local = self.svc.gstore.load_post_file(self.gid, "series", pid)
+            self.assertEqual(local["selection"][0]["id"], show_id)
+            self.assertIs(local["selection"][0]["is_dir"], True)
+            # 验证后续定时平铺扫描不会把该目录当单文件丢弃，且能识别新增文件
+            drive.add_file(show_id, "E02.mkv", b"route-omitted-isdir-ep2")
+            probe = await self.svc.sync._scan_flat_source({**local, "_gid": self.gid, "_pid": pid})
+            self.assertFalse(probe.get("source_missing"))
+            self.assertFalse(probe.get("fallback_full"))
+            self.assertEqual({f["path"] for f in probe["files"]}, {"ShowDir/E01.mkv", "ShowDir/E02.mkv"})
 
     # ── 群告警 ──
 

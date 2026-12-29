@@ -15,7 +15,11 @@ from typing import Any, Dict, List, Optional, Set, Tuple
 
 import rapid_crypto as rc
 import rapid_group_crypto as gc
-from rapid_common import UserError, file_pickcode, file_sha1, hash_item_range, host_method, is_auth_error
+from rapid_common import (
+    UserError, file_pickcode, file_sha1, hash_item_range, host_method,
+    is_auth_error, is_list_limit_error, is_rate_limit_error,
+    optional_host_method, require_115_drive,
+)
 
 HASH_TIMEOUT = 25              # Relay 单个保种者最多等 12 秒、总共 28 秒；算不完的结果没有意义
 MAX_RANGE_BYTES = 1024 * 1024
@@ -309,6 +313,7 @@ class SeedManager:
             raise UserError("不能认领整个网盘根目录，请选择存放该资源的具体文件夹")
         if not rc.is_int(drive_id):
             raise UserError("网盘不合法")
+        require_115_drive(self.svc.ctx, drive_id)
         folder_id = folder
         post, manifest = await self.svc.load_manifest(gid, pid)
         drive = await self.svc.ctx.get_drive(drive_id)
@@ -319,30 +324,48 @@ class SeedManager:
             raise UserError(str(getattr(exc, "message", exc))) from None
         wanted = {(item["size"], item["sha1"]) for item in manifest["items"]}
         found: Dict[Tuple[int, str], Dict[str, Any]] = {}
-        stack, seen_dirs, seen_files = [str(folder_id or "0")], set(), 0
+        flat_fn = optional_host_method(drive, "list_files_flat")
         try:
-            while stack:
-                dir_id = stack.pop()
-                if dir_id in seen_dirs:
-                    continue
-                seen_dirs.add(dir_id)
-                if len(seen_dirs) > MAX_CLAIM_DIRS:
-                    raise UserError(f"所选目录下的子目录超过 {MAX_CLAIM_DIRS} 个，请选更小的目录")
-                for f in await list_files(dir_id):
-                    if f.is_dir:
-                        stack.append(str(f.id))
+            if flat_fn is not None:
+                # 优先平铺读取（500 子目录 501→1 请求）；命中上限直接报错，绝不回退递归白扫
+                for f in await flat_fn(folder_id, max_items=MAX_CLAIM_FILES):
+                    if getattr(f, "is_dir", False):
                         continue
-                    seen_files += 1
-                    if seen_files > MAX_CLAIM_FILES:
-                        raise UserError(f"所选目录下的文件超过 {MAX_CLAIM_FILES} 个，请选更小的目录")
                     sha1, pickcode, size = file_sha1(f), file_pickcode(f), getattr(f, "size", None)
+                    direct_pid = str(getattr(f, "parent_id", "") or "")
                     if sha1 and pickcode and rc.is_int(size) and (size, sha1) in wanted:
-                        found.setdefault((size, sha1), {"pickcode": pickcode, "file_id": str(f.id), "parent_id": dir_id})
+                        found.setdefault(
+                            (size, sha1),
+                            {"pickcode": pickcode, "file_id": str(f.id), "parent_id": direct_pid},
+                        )
+            else:
+                stack, seen_dirs, seen_files = [str(folder_id or "0")], set(), 0
+                while stack:
+                    dir_id = stack.pop()
+                    if dir_id in seen_dirs:
+                        continue
+                    seen_dirs.add(dir_id)
+                    if len(seen_dirs) > MAX_CLAIM_DIRS:
+                        raise UserError(f"所选目录下的子目录超过 {MAX_CLAIM_DIRS} 个，请选更小的目录")
+                    for f in await list_files(dir_id):
+                        if f.is_dir:
+                            stack.append(str(f.id))
+                            continue
+                        seen_files += 1
+                        if seen_files > MAX_CLAIM_FILES:
+                            raise UserError(f"所选目录下的文件超过 {MAX_CLAIM_FILES} 个，请选更小的目录")
+                        sha1, pickcode, size = file_sha1(f), file_pickcode(f), getattr(f, "size", None)
+                        if sha1 and pickcode and rc.is_int(size) and (size, sha1) in wanted:
+                            found.setdefault((size, sha1), {"pickcode": pickcode, "file_id": str(f.id), "parent_id": dir_id})
         except UserError:
             raise
         except Exception as exc:  # noqa: BLE001
             if is_auth_error(exc):
                 raise UserError("115 登录已失效，请重新登录后再试") from None
+            if is_rate_limit_error(exc):
+                raise UserError(str(exc) or "115 接口触发频率限制，请稍等几分钟再试", 429) from None
+            if is_list_limit_error(exc):
+                raise UserError(f"所选目录下的文件超过 {MAX_CLAIM_FILES} 个，请选更小的目录") from None
             raise UserError(f"读取网盘目录失败：{exc}", 502) from None
         entries = {}
         for item in manifest["items"]:
