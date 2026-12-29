@@ -180,6 +180,7 @@
     var selDirs = dict()
     tree.root.ids.forEach(function (id) { sel[id] = true })
     tree.root.empties.forEach(function (p) { selDirs[p] = true })
+    container.classList.add('tree')
     container.innerHTML = treeHtml(tree.root, 0) || '<div class="empty-state">没有文件</div>'
 
     function sync() {

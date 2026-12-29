@@ -539,6 +539,35 @@ async function open (page) {
   await click('[data-post="p1"] [data-p=detail]')
   await until(`document.querySelector('#g-dlg input[data-id="2"]') && document.querySelector('#gd-pick .dp-list .entry')`, 'post detail tree')
   assert(lastCall('GET', '/groups/gA1/posts/p1'))
+  const treeLayout = await evaluate(`(() => {
+    const tree = document.querySelector('#gd-tree')
+    const sum = tree.querySelector('summary.node')
+    const sumStyle = getComputedStyle(sum)
+    const nameRect = sum.querySelector('.name').getBoundingClientRect()
+    const size = sum.querySelector('.size')
+    const sizeRect = size.getBoundingClientRect()
+    const sizeStyle = getComputedStyle(size)
+    const childrenStyle = getComputedStyle(tree.querySelector('.children'))
+    const allLabelStyle = getComputedStyle(document.querySelector('#gd-all').parentElement)
+    return {
+      hasTree: tree.classList.contains('tree'),
+      display: sumStyle.display,
+      listStyleType: sumStyle.listStyleType,
+      gap: parseFloat(sumStyle.columnGap),
+      nameSizeGap: sizeRect.left - nameRect.right,
+      sizeWhiteSpace: sizeStyle.whiteSpace,
+      childrenIndent: parseFloat(childrenStyle.paddingLeft),
+      allLabelMarginTop: allLabelStyle.marginTop,
+    }
+  })()`)
+  assert.equal(treeLayout.hasTree, true)
+  assert.equal(treeLayout.display, 'flex')
+  assert.equal(treeLayout.listStyleType, 'none')
+  assert(treeLayout.gap >= 6, 'expected summary.node columnGap >= 6, got ' + treeLayout.gap)
+  assert(treeLayout.nameSizeGap >= 6, 'expected gap between .name and .size >= 6, got ' + treeLayout.nameSizeGap)
+  assert.equal(treeLayout.sizeWhiteSpace, 'nowrap')
+  assert(treeLayout.childrenIndent >= 18, 'expected .children paddingLeft >= 18, got ' + treeLayout.childrenIndent)
+  assert.equal(treeLayout.allLabelMarginTop, '0px')
   assert.match(await text('#gd-count'), /已选 3 \/ 3/)
   await evaluate(`document.querySelector('#g-dlg input[data-id="2"]').click()`)
   assert.match(await text('#gd-count'), /已选 2 \/ 3/)
