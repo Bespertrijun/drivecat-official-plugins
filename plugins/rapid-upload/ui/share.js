@@ -12,7 +12,12 @@
       ? ctx.selected_files
       : (ctx.selected_file ? [ctx.selected_file] : [])
     return files.map(function (f) {
-      return { id: String(f.id), name: f.name || '', is_dir: !!f.is_dir, parent_id: f.parent_id ? String(f.parent_id) : null }
+      return {
+        id: String(f.id),
+        name: f.name || '',
+        is_dir: !!f.is_dir,
+        parent_id: f.parent_id != null && f.parent_id !== '' ? String(f.parent_id) : null,
+      }
     })
   }
 
@@ -95,8 +100,13 @@
         RU.setMsg($('#msg'), '')
         $('#codes').classList.remove('hidden')
         $('#codes-text').value = res.text
-        $('#codes-info').textContent = res.count + ' 条 · ' + RU.fmtSize(res.total_size) +
-          (res.skipped.length ? ' · ' + res.skipped.length + ' 个没有 SHA1 已跳过' : '')
+        var skipped = Array.isArray(res.skipped) ? res.skipped : []
+        var skipInfo = skipped.length
+          ? ' · 已跳过 ' + skipped.length + ' 项（' + skipped.slice(0, 3).map(function (s) {
+            return s.path + '：' + s.reason
+          }).join('；') + (skipped.length > 3 ? '…' : '') + '）'
+          : ''
+        $('#codes-info').textContent = res.count + ' 条 · ' + RU.fmtSize(res.total_size) + skipInfo
         DriveCat.resize()
       })
       .catch(function (err) { RU.setMsg($('#msg'), err.message, 'err') })

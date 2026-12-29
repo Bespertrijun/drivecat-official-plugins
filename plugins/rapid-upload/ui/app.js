@@ -130,8 +130,13 @@
       .then(function (res) {
         $('#codes-export-result').classList.remove('hidden')
         $('#codes-export-text').value = res.text
-        $('#codes-export-info').textContent = res.count + ' 条 · ' + RU.fmtSize(res.total_size) +
-          (res.skipped.length ? ' · ' + res.skipped.length + ' 个没有 SHA1 已跳过' : '')
+        var skipped = Array.isArray(res.skipped) ? res.skipped : []
+        var skipInfo = skipped.length
+          ? ' · 已跳过 ' + skipped.length + ' 项（' + skipped.slice(0, 3).map(function (s) {
+            return s.path + '：' + s.reason
+          }).join('；') + (skipped.length > 3 ? '…' : '') + '）'
+          : ''
+        $('#codes-export-info').textContent = res.count + ' 条 · ' + RU.fmtSize(res.total_size) + skipInfo
         RU.setMsg(msg, '')
       })
       .catch(function (err) { RU.setMsg(msg, err.message, 'err') })
