@@ -27,14 +27,48 @@ from rapid_group_sync import ACTIVE
 LOCATION_KEYS = ("drive_id", "drive_name", "parent_id", "target_label", "last_saved_at")
 MANIFESTS = "manifests"                   # 与 rapid_groups.MANIFESTS 一致（不反向导入，避免循环）
 SAVED_STATES = ("unsaved", "partial", "complete", "has_update")
+MAX_REMOTE_REPLY = 200                    # 与 rapid_groups.MAX_REPLY_MESSAGE 一致：截断标题/路径，保留固定后缀
 
 
 def _key(gid: str, pid: str) -> str:
     return f"{gid}:{pid}"
 
 
-def _sha1s(entry: Optional[Dict[str, Any]]) -> Set[str]:
-    return {s for s in (entry or {}).get("saved_sha1s") or [] if rc.is_sha1_lower(s)}
+def sha1_set(raw: Any, log: Any = None, label: str = "") -> Set[str]:
+    """容错读取持久化 SHA1 集合：非列表/集合（如损坏的 int/str/dict）记警告并降级为空集，绝不抛 TypeError 或逐字符拆分。"""
+    if raw is None:
+        return set()
+    if not isinstance(raw, (list, tuple, set)):
+        if log is not None:
+            log.warning(f"[RapidUpload] 台账字段 {label or 'sha1s'} 类型异常（{type(raw).__name__}），已忽略")
+        return set()
+    return {s for s in raw if rc.is_sha1_lower(s)}
+
+
+def _sha1s(entry: Optional[Dict[str, Any]], log: Any = None, label: str = "") -> Set[str]:
+    return sha1_set((entry or {}).get("saved_sha1s"), log, label)
+
+
+def _format_remote_reply(title: str, count: int, where: str, suffix: str = "",
+                         max_len: int = MAX_REMOTE_REPLY) -> str:
+    """组装远程 /save 入队回执：总长度不超过 max_len，超长时优先截断标题与路径，确保固定 suffix 完整保留。"""
+    head = "已加入秒存队列：「"
+    mid = f"」{count} 个文件 → "
+    full = f"{head}{title}{mid}{where}{suffix}"
+    if len(full) <= max_len:
+        return full
+    fixed = len(head) + len(mid) + len(suffix)
+    budget = max(0, max_len - fixed)
+    if budget == 0:
+        return (f"{head}{mid}{suffix}")[:max_len]
+    t_budget = max(1, min(len(title), (budget * 2) // 3 or 1))
+    w_budget = max(0, budget - t_budget)
+    if len(where) < w_budget:
+        t_budget = min(len(title), budget - len(where))
+        w_budget = len(where)
+    t_out = title if len(title) <= t_budget else (title[: max(1, t_budget - 1)] + "…" if t_budget > 1 else title[:1])
+    w_out = where if len(where) <= w_budget else (where[: max(1, w_budget - 1)] + "…" if w_budget > 1 else where[:w_budget])
+    return f"{head}{t_out}{mid}{w_out}{suffix}"[:max_len]
 
 
 def _rev(value: Any) -> int:
@@ -62,6 +96,7 @@ class SavedLedger:
         self.log = svc.log
         self._remote: Dict[str, str] = {}      # "gid:pid" → 最近一次远程秒存的任务 ID（同帖合并）
         self._remote_locks: Dict[str, asyncio.Lock] = {}   # 2.16：按 (gid, pid) 的远程秒存入队锁
+        self._inflight_remote: Dict[str, int] = {}         # R4-P2-02：等待锁 / 同步 / 拉清单中的同帖远程请求计数
 
     # ── 台账读写 ──
 
@@ -71,9 +106,123 @@ class SavedLedger:
     def _save(self, saved: Dict[str, Dict[str, Any]]) -> None:
         self.svc.gstore.save_saved(saved)
 
+    def _load_meta(self) -> Dict[str, Dict[str, int]]:
+        loader = getattr(self.svc.gstore, "load_saved_meta", None)
+        return loader() if callable(loader) else {}
+
+    def _save_meta(self, meta: Dict[str, Dict[str, int]]) -> None:
+        saver = getattr(self.svc.gstore, "save_saved_meta", None)
+        if callable(saver):
+            saver(meta)
+
+    def clear_gen(self, gid: str, pid: str) -> int:
+        if not isinstance(gid, str) or not gc.is_ident(pid):
+            return 0
+        key = _key(gid, pid)
+        rec = self._load_meta().get(key)
+        meta_cg = rec["clear_gen"] if isinstance(rec, dict) and rc.is_int(rec.get("clear_gen")) and rec["clear_gen"] >= 0 else 0
+        raw = self._load().get(key)
+        ent_cg = raw.get("clear_gen") if isinstance(raw, dict) and rc.is_int(raw.get("clear_gen")) and raw["clear_gen"] >= 0 else 0
+        return max(meta_cg, ent_cg)
+
+    def _live_entry(self, key: str, raw: Any, meta: Optional[Dict[str, Dict[str, int]]] = None) -> Optional[Dict[str, Any]]:
+        """R2-P2-02：识别 clear() 写入 meta 后、删 saved 前崩溃残留的幽灵条目。"""
+        if not isinstance(raw, dict):
+            return None
+        m = (meta if meta is not None else self._load_meta()).get(key)
+        meta_cg = m["clear_gen"] if isinstance(m, dict) and rc.is_int(m.get("clear_gen")) and m["clear_gen"] >= 0 else 0
+        ent_cg = raw.get("clear_gen") if rc.is_int(raw.get("clear_gen")) and raw["clear_gen"] >= 0 else 0
+        if meta_cg > ent_cg:
+            return None
+        return raw
+
+    def live_saved(self) -> Dict[str, Dict[str, Any]]:
+        saved = self._load()
+        meta = self._load_meta()
+        out: Dict[str, Dict[str, Any]] = {}
+        for key, raw in saved.items():
+            live = self._live_entry(key, raw, meta)
+            if live is not None:
+                out[key] = live
+        return out
+
+    def next_intent_gen(self, gid: str, pid: str) -> int:
+        """为该帖分配单调递增的追更/勾选/目标意图代次（同步执行，在任何 await 之前调用）。"""
+        if not isinstance(gid, str) or not gc.is_ident(pid):
+            return 0
+        key = _key(gid, pid)
+        meta = self._load_meta()
+        rec = meta.get(key) or {"clear_gen": 0, "intent_gen": 0}
+        entry = self._live_entry(key, self._load().get(key), meta) or {}
+        e_follow = entry.get("auto_follow_gen") if rc.is_int(entry.get("auto_follow_gen")) else 0
+        e_skip = entry.get("skipped_gen") if rc.is_int(entry.get("skipped_gen")) else 0
+        e_target = entry.get("target_gen") if rc.is_int(entry.get("target_gen")) else 0
+        cg = max(rec.get("clear_gen", 0), entry.get("clear_gen") if rc.is_int(entry.get("clear_gen")) else 0)
+        nxt = max(rec.get("intent_gen", 0), e_follow, e_skip, e_target) + 1
+        meta[key] = {"clear_gen": cg, "intent_gen": nxt}
+        self._save_meta(meta)
+        return nxt
+
+    def _bump_clear(self, gid: str, pid: str) -> Tuple[int, int]:
+        if not isinstance(gid, str) or not gc.is_ident(pid):
+            return 0, 0
+        key = _key(gid, pid)
+        meta = self._load_meta()
+        rec = meta.get(key) or {"clear_gen": 0, "intent_gen": 0}
+        raw = self._load().get(key)
+        entry = raw if isinstance(raw, dict) else {}
+        e_follow = entry.get("auto_follow_gen") if rc.is_int(entry.get("auto_follow_gen")) else 0
+        e_skip = entry.get("skipped_gen") if rc.is_int(entry.get("skipped_gen")) else 0
+        e_target = entry.get("target_gen") if rc.is_int(entry.get("target_gen")) else 0
+        e_clear = entry.get("clear_gen") if rc.is_int(entry.get("clear_gen")) and entry["clear_gen"] >= 0 else 0
+        cg = max(rec.get("clear_gen", 0), e_clear) + 1
+        ig = max(rec.get("intent_gen", 0), e_follow, e_skip, e_target) + 1
+        meta[key] = {"clear_gen": cg, "intent_gen": ig}
+        self._save_meta(meta)
+        return cg, ig
+
+    def _has_post_task(self, gid: str, pid: str) -> bool:
+        receiver = getattr(self.svc, "receiver", None)
+        tasks = getattr(receiver, "tasks", None) if receiver is not None else None
+        if not isinstance(tasks, dict):
+            return False
+        for t in tasks.values():
+            if not isinstance(t, dict):
+                continue
+            src = t.get("source")
+            if isinstance(src, dict) and src.get("kind") == "group" and src.get("group_id") == gid and src.get("post_id") == pid:
+                return True
+        return False
+
+    def _has_inflight_activity(self, gid: str, pid: str) -> bool:
+        """R4-P1-03 / R4-P2-02：检查同帖是否存在尚未注册成任务的在途创建或远程秒存请求。"""
+        if self._inflight_remote.get(_key(gid, pid), 0) > 0:
+            return True
+        receiver = getattr(self.svc, "receiver", None)
+        inflight = getattr(receiver, "_inflight_creates", None) if receiver is not None else None
+        return isinstance(inflight, dict) and inflight.get((gid, pid), 0) > 0
+
+    def release_unused_intent(self, gid: str, pid: str, gen: int = 0) -> None:
+        """R3-P2-02 / R4-P1-03 / R5-P2-01：建任务在 load_manifest 404 / 版本冲突等阶段失败时，安全回收刚新建且无其他依赖的元数据条目。
+        绝不删除 clear_gen > 0、已有台账、有关联任务或仍有其他同帖在途请求的元数据；
+        当同帖多个在途请求全部失败（含高代次先失败、低代次最后退出）时，由最后一个退出的在途请求统一安全回收。"""
+        if not isinstance(gid, str) or not gc.is_ident(pid) or not rc.is_int(gen) or gen < 0:
+            return
+        key = _key(gid, pid)
+        meta = self._load_meta()
+        rec = meta.get(key)
+        if not isinstance(rec, dict):
+            return
+        if rec.get("clear_gen", 0) != 0 or rec.get("intent_gen", 0) < gen:
+            return
+        if key in self._load() or self._has_post_task(gid, pid) or self._has_inflight_activity(gid, pid):
+            return
+        meta.pop(key, None)
+        self._save_meta(meta)
+
     def entry(self, gid: str, pid: str) -> Optional[Dict[str, Any]]:
-        entry = self._load().get(_key(gid, pid))
-        return entry if isinstance(entry, dict) else None
+        key = _key(gid, pid)
+        return self._live_entry(key, self._load().get(key))
 
     def _post(self, gid: str, pid: str) -> Optional[Dict[str, Any]]:
         posts = self.svc.cache(gid).get("posts")
@@ -160,13 +309,15 @@ class SavedLedger:
         return out
 
     def annotate(self, gid: str, posts: Iterable[Dict[str, Any]]) -> List[Dict[str, Any]]:
-        """给帖子列表逐条加 saved 字段（只读一次台账文件）。"""
+        """给帖子列表逐条加 saved 字段（只读一次台账与元数据文件）。"""
         saved = self._load()
+        meta = self._load_meta()
         out = []
         for post in posts:
             pid = post.get("post_id")
-            entry = saved.get(_key(gid, pid)) if isinstance(pid, str) else None
-            state = self.state(gid, pid, entry) if isinstance(entry, dict) else {"saved": False, "status": "unsaved"}
+            key = _key(gid, pid) if isinstance(pid, str) else ""
+            entry = self._live_entry(key, saved.get(key), meta) if key else None
+            state = self.state(gid, pid, entry) if entry is not None else {"saved": False, "status": "unsaved"}
             out.append({**post, "saved": state})
         return out
 
@@ -182,9 +333,10 @@ class SavedLedger:
             raise UserError("群里没有这个资源（可能已被撤回）", 404)
         saved = self._load()
         key = _key(gid, pid)
-        old = saved.get(key) if isinstance(saved.get(key), dict) else {}
+        cur_cg = self.clear_gen(gid, pid)
+        old = self._live_entry(key, saved.get(key)) or {}
         total = self._post_total(gid, pid)
-        saved[key] = {
+        entry_new: Dict[str, Any] = {
             **old,
             "saved_revision": max(_rev(old.get("saved_revision")), latest),
             "saved_sha1s": sorted(_sha1s(old)),
@@ -193,16 +345,35 @@ class SavedLedger:
             "manual_marked": True,
             "auto_follow": bool(old.get("auto_follow")),
         }
+        if cur_cg > 0:
+            entry_new["clear_gen"] = cur_cg
+        saved[key] = entry_new
         self._save(saved)
         return self.state(gid, pid, saved[key])
 
     def clear(self, gid: str, pid: str) -> Dict[str, Any]:
-        """清除已存标记（连同追更开关和上次位置一起清掉；不动 115 里的文件）。"""
+        """清除已存标记（连同追更开关和上次位置一起清掉；不动 115 里的文件）。
+        P1-04：递增独立的单帖 clear_gen/intent_gen，阻止清除前已入队的旧任务回写复活台账；
+        R3-P2-02：对不存在的帖子（无台账、无元数据、无已知帖子、无关联任务）不额外持久化无效元数据；
+        若该帖仍有活动中的远程秒存任务，保留 _remote 去重映射直到任务结束，避免重复入队。"""
         self.svc._require(gid, active=False)
+        if not gc.is_ident(pid):
+            raise UserError("帖子 ID 不合法")
+        key = _key(gid, pid)
         saved = self._load()
-        if saved.pop(_key(gid, pid), None) is not None:
+        has_saved = key in saved
+        has_meta = key in self._load_meta()
+        has_known = self.svc.known_revision(gid, pid) > 0
+        has_task = self._has_post_task(gid, pid)
+        has_inflight = self._has_inflight_activity(gid, pid)
+        if has_saved or has_meta or has_known or has_task or has_inflight:
+            self._bump_clear(gid, pid)
+        if has_saved:
+            saved.pop(key, None)
             self._save(saved)
-        self._remote.pop(_key(gid, pid), None)
+        receiver = getattr(self.svc, "receiver", None)
+        if receiver is None or not self._task_active(receiver, self._remote.get(key)):
+            self._remote.pop(key, None)
         return {"saved": False, "status": "unsaved"}
 
     def forget_group(self, gid: str) -> int:
@@ -213,6 +384,12 @@ class SavedLedger:
             saved.pop(k, None)
         if keys:
             self._save(saved)
+        meta = self._load_meta()
+        mkeys = [k for k in meta if k.startswith(prefix)]
+        if mkeys:
+            for k in mkeys:
+                meta.pop(k, None)
+            self._save_meta(meta)
         for store in (self._remote, self._remote_locks):
             for k in [k for k in store if k.startswith(prefix)]:
                 store.pop(k, None)
@@ -254,26 +431,45 @@ class SavedLedger:
         """cmd 已通过 on_group_cmd 的全部校验；cmd['seq'] 只是 Bot 侧给帖子的展示序号，这里不依赖它。
 
         2.16：同帖入队锁内串行执行「是否已在队列 → 拉清单 → 建任务 → 记录任务 ID」，
-        并发的第二条指令拿到锁时一定能看到第一条建好的任务，直接回 queued。"""
+        并发的第二条指令拿到锁时一定能看到第一条建好的任务，直接回 queued。
+        R2-P1-02：在等待锁、同步帖子及拉取清单之前同步捕获身份快照与单帖 clear_gen，
+        入队前复核，防止等待期间 clear() / 换身份 / 换默认目录后仍按旧授权复活台账。"""
+        if not isinstance(gid, str) or not gc.is_ident(pid):
+            return "post_not_found", "帖子 ID 不合法"
+        ident_snap = self.svc.identity_snapshot(gid) if hasattr(self.svc, "identity_snapshot") else None
+        clear_gen0 = self.clear_gen(gid, pid)
         key = _key(gid, pid)
-        lock = self._remote_locks.get(key)
-        if lock is None:
-            lock = self._remote_locks[key] = asyncio.Lock()
-        async with lock:
-            return await self._remote_save_locked(gid, pid, key)
+        self._inflight_remote[key] = self._inflight_remote.get(key, 0) + 1
+        try:
+            lock = self._remote_locks.get(key)
+            if lock is None:
+                lock = self._remote_locks[key] = asyncio.Lock()
+            async with lock:
+                return await self._remote_save_locked(gid, pid, key, ident_snap, clear_gen0)
+        finally:
+            rem = self._inflight_remote.get(key, 0) - 1
+            if rem > 0:
+                self._inflight_remote[key] = rem
+            else:
+                self._inflight_remote.pop(key, None)
+                self.release_unused_intent(gid, pid, 0)
 
-    async def _remote_save_locked(self, gid: str, pid: str, key: str) -> Tuple[str, str]:
+    async def _remote_save_locked(self, gid: str, pid: str, key: str,
+                                  ident_snap: Optional[Dict[str, Any]], clear_gen0: int) -> Tuple[str, str]:
         rec = self.svc.groups.get(gid)
         if rec is None or rec.get("status") != "active":
             return "error", "本机已不在这个群"
+        if ident_snap is not None and self.svc.identity_snapshot(gid) != ident_snap:
+            return "error", "群身份已变化，本次远程秒存已取消"
+        if self.clear_gen(gid, pid) != clear_gen0:
+            return "error", "该资源的已存记录刚被清除，本次远程秒存已取消"
+        if not rec.get("remote_save_enabled"):
+            return "disabled", "对方关闭了远程秒存"
         receiver = getattr(self.svc, "receiver", None)
         if receiver is None:
             return "error", "接收服务未启动"
-        drive_id = rec.get("default_drive_id")
-        if not rc.is_int(drive_id):
+        if not rc.is_int(rec.get("default_drive_id")):
             return "no_target", "对方还没设置这个群的默认秒存目录"
-        parent = str(rec.get("default_parent_id") or "0")
-        label = rec.get("default_target_label") or ""
 
         if self._task_active(receiver, self._remote.get(key)):
             return "queued", "这个资源已在秒存队列中"
@@ -292,16 +488,45 @@ class SavedLedger:
                 return "post_not_found", "群里没有这个资源（可能已被撤回）"
             raise
 
+        # R2-P1-02：异步拉清单返回后复核身份、clear_gen、群状态、远程开关及最新默认目录
+        rec = self.svc.groups.get(gid)
+        if rec is None or rec.get("status") != "active":
+            return "error", "本机已不在这个群"
+        if ident_snap is not None and self.svc.identity_snapshot(gid) != ident_snap:
+            return "error", "群身份已变化，本次远程秒存已取消"
+        if self.clear_gen(gid, pid) != clear_gen0:
+            return "error", "该资源的已存记录刚被清除，本次远程秒存已取消"
+        if not rec.get("remote_save_enabled"):
+            return "disabled", "对方关闭了远程秒存"
+        drive_id = rec.get("default_drive_id")
+        if not rc.is_int(drive_id):
+            return "no_target", "对方还没设置这个群的默认秒存目录"
+        parent = str(rec.get("default_parent_id") or "0")
+        label = rec.get("default_target_label") or ""
+        if self._task_active(receiver, self._remote.get(key)):
+            return "queued", "这个资源已在秒存队列中"
+
         title = self._title(gid, pid, manifest.get("title", "") or pid)
         entry = self.entry(gid, pid)
-        seen = _sha1s(entry)
+        seen = _sha1s(entry, self.log, f"{key}.saved_sha1s")
         state = self.state(gid, pid, entry) if entry else {"saved": False}
         if entry and not seen and state.get("manual_marked") and not state.get("has_update"):
             return "already_saved", f"「{title}」已手动标记为已存"
         if seen and all(i["sha1"] in seen for i in manifest["items"]):
             return "already_saved", f"「{title}」已存过，没有新文件"
 
+        is_series = (info.get("card") or {}).get("is_series") is True
+        want_follow: Optional[bool] = (
+            True
+            if (bool(rec.get("remote_save_auto_follow")) and is_series
+                and not (entry and (entry.get("auto_follow") or entry.get("auto_follow_disabled"))))
+            else None
+        )
         kwargs: Dict[str, Any] = {"exclude_sha1s": seen} if seen else {}   # 首次存保留空目录
+        kwargs["expected_clear_gen"] = clear_gen0
+        if want_follow is not None:
+            kwargs["enable_auto_follow"] = want_follow
+            kwargs["remote_default_follow"] = True
         try:
             # 2.16：复用刚验证过的 (info, manifest)，不再让接收引擎二次向 Relay 拉清单
             task = await receiver.create_group_task(group_id=gid, post_id=pid, drive_id=drive_id,
@@ -314,5 +539,6 @@ class SavedLedger:
         self._remote[key] = task["id"]
         where = label or task.get("target", {}).get("drive_name") or "默认目录"
         count = task.get("total", 0)
-        self.log.info(f"[RapidUpload] 群 {gid} 远程秒存 {pid} r{info['revision']}：{count} 个文件入队")
-        return "queued", f"已加入秒存队列：「{title}」{count} 个文件 → {where}"
+        suffix = "（完成后自动追更）" if want_follow else ""
+        self.log.info(f"[RapidUpload] 群 {gid} 远程秒存 {pid} r{info['revision']}：{count} 个文件入队{suffix}")
+        return "queued", _format_remote_reply(title, count, where, suffix)

@@ -29,7 +29,7 @@ INFO_KEYS = ("owner_member_id", "require_approval", "allow_member_invite", "max_
              "member_count", "pending_count", "created_at", "updated_at")
 MEMBER_KEYS = ("member_id", "role", "status", "client_type", "online", "created_at", "approved_at", "last_seen_at")
 INACTIVE = ("kicked", "left", "rejected", "dissolved", "not_found")
-LOCAL_BOOL = ("remote_save_enabled", "auto_seed")
+LOCAL_BOOL = ("remote_save_enabled", "remote_save_auto_follow", "auto_seed")
 
 
 def _b64u(raw: bytes) -> str:
@@ -185,7 +185,7 @@ class GroupManager:
             "group_id": gid, "relay": relay, "member_id": mid, "member_secret": data["member_secret"],
             "key_b64u": _b64u(group_key), "role": "owner", "nickname": member_profile["nickname"],
             "joined_at": int(time.time()), "status": "active",
-            "remote_save_enabled": False, "auto_seed": True,
+            "remote_save_enabled": False, "remote_save_auto_follow": False, "auto_seed": True,
             "identity_id": gc.new_ident(),         # 2.6 ⑪：不可复用的本地身份标识
         }
         self.svc._save_index()
@@ -230,15 +230,23 @@ class GroupManager:
                     continue
                 raise UserError(describe_group_error(err), _status(err)) from None
         status = data.get("status") if data.get("status") in ("active", "pending") else "active"
+        # R2-P2-04：退群未 forget 直接重加同群也会生成全新的 member_id / identity_id，统一隔离旧身份台账与订阅
+        next_epoch = 0
+        if old is not None:
+            next_epoch = self.svc.identity_epoch(gid) + 1
+            await self._isolate_identity(gid, old)
         rec = {
             "group_id": gid, "relay": relay, "member_id": mid, "member_secret": data["member_secret"],
             "key_b64u": link["key_b64u"], "role": "member", "nickname": member_profile["nickname"],
             "joined_at": int(time.time()), "status": status,
-            "remote_save_enabled": bool(old and old.get("remote_save_enabled")),
+            "remote_save_enabled": False,
+            "remote_save_auto_follow": False,
             "auto_seed": bool(old.get("auto_seed", True)) if old else True,
             # 2.6 ⑪：每次加群都新生成不可复用的本地身份标识（退群 + forget 后重新加入同群也不会复用）
             "identity_id": gc.new_ident(),
         }
+        if next_epoch > 0:
+            rec["identity_epoch"] = next_epoch
         self.svc.groups[gid] = rec
         self.svc._keys.pop(gid, None)
         self.svc._save_index()
@@ -518,8 +526,8 @@ class GroupManager:
             raise UserError(str(exc)) from None
 
     # 2.6：覆盖导入后重置为默认值的本机设置（身份变化时绝不继承旧身份的远程秒存授权与目录）
-    LOCAL_DEFAULTS = (("remote_save_enabled", False), ("auto_seed", True), ("default_drive_id", None),
-                      ("default_parent_id", "0"), ("default_target_label", ""))
+    LOCAL_DEFAULTS = (("remote_save_enabled", False), ("remote_save_auto_follow", False), ("auto_seed", True),
+                      ("default_drive_id", None), ("default_parent_id", "0"), ("default_target_label", ""))
 
     @staticmethod
     def _identity(rec: Dict[str, Any]) -> tuple:

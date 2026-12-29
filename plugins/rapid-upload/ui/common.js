@@ -12,6 +12,7 @@
   function api(method, path, body) {
     return DriveCat.fetch('/rapid' + path, {
       method: method,
+      cache: 'no-store',
       headers: { 'Content-Type': 'application/json' },
       body: body === undefined ? undefined : JSON.stringify(body),
     }).then(function (r) {

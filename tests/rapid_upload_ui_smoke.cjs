@@ -90,6 +90,7 @@ function route (method, path, body) {
   if (path === '/groups/gA1/local-settings' && method === 'PUT') {
     const g = state.groups[0]
     if ('remote_save_enabled' in body) g.remote_save_enabled = !!body.remote_save_enabled
+    if ('remote_save_auto_follow' in body) g.remote_save_auto_follow = !!body.remote_save_auto_follow
     if ('auto_seed' in body) g.auto_seed = !!body.auto_seed
     if ('default_drive_id' in body) {
       if (body.default_drive_id == null) {
@@ -158,7 +159,7 @@ function route (method, path, body) {
   if (pd && method === 'GET') {
     const p = state.gposts.find(x => x.post_id === pd[1])
     return { post_id: p.post_id, seq: p.seq, revision: p.revision, author_member_id: p.author_member_id, card: p.card,
-      items: previewItems, empty_dirs: ['Show/Extras'], file_count: 3, total_size: 6000 }
+      saved: p.saved, items: previewItems, empty_dirs: ['Show/Extras'], file_count: 3, total_size: 6000 }
   }
   if (pd && method === 'PATCH') {
     const p = state.gposts.find(x => x.post_id === pd[1])
@@ -167,6 +168,14 @@ function route (method, path, body) {
   }
   const ps = path.match(/^\/groups\/gA1\/posts\/(\w+)\/save$/)
   if (ps && method === 'POST') return groupTask(body.selected_item_ids ? body.selected_item_ids.length : 3)
+  const pi = path.match(/^\/groups\/gA1\/posts\/(\w+)\/save-incremental$/)
+  if (pi && method === 'POST') return groupTask(1)
+  const af = path.match(/^\/groups\/gA1\/posts\/(\w+)\/auto-follow\?enabled=(true|false)$/)
+  if (af && method === 'PUT') {
+    const p = state.gposts.find(x => x.post_id === af[1])
+    if (p) p.saved = Object.assign({}, p.saved || {}, { auto_follow: af[2] === 'true' })
+    return { auto_follow: af[2] === 'true', saved: p ? p.saved : {} }
+  }
   const pf = path.match(/^\/groups\/gA1\/posts\/(\w+)\/files$/)
   if (pf && method === 'PUT') {
     const p = state.gposts.find(x => x.post_id === pf[1])
@@ -804,16 +813,165 @@ async function open (page) {
   assert.match(await text('#gs-def-status'), /已设置/)
   assert.match(await text('#gs-local-msg'), /本机设置已保存，当前默认目录：备用115 \/影视\/电影/)
   assert.deepEqual(lastCall('PUT', '/groups/gA1/local-settings').body, {
-    remote_save_enabled: false, auto_seed: false, default_drive_id: 3, default_parent_id: '1234567890123456789', default_target_label: '/影视/电影',
+    remote_save_enabled: false, remote_save_auto_follow: false, auto_seed: false, default_drive_id: 3, default_parent_id: '1234567890123456789', default_target_label: '/影视/电影',
   })
 
-  // 切到资源页：帖子卡片与详情弹窗里「存到本群默认目录」变为可用并显示已存路径；再切回群设置仍保持收起与路径展示
+  // 切到资源页：帖子卡片与详情弹窗里「存到本群默认目录」变为可用并显示已存路径；
+  // 非连载（含非法字符串 "false"）p1 不展示追更勾选框，连载 p2 首次真实秒存默认勾选自动追更并提交 enable_auto_follow=true
+  state.gposts[0].card.is_series = 'false'
   await click('#g-views [data-view=posts]')
   await until(postCount(2), 'back to posts after default dir')
   await click('[data-post="p1"] [data-p=save]')
   await until(`document.querySelector('[data-post="p1"] [data-p=save-default]')`, 'post save panel enabled')
   assert.equal(await evaluate(`document.querySelector('[data-post="p1"] [data-p=save-default]').disabled`), false)
   assert.match(await text('[data-post="p1"] .g-save'), /本群默认目录：备用115 \/影视\/电影/)
+  assert.equal(await evaluate(`!document.querySelector('[data-post="p1"] .g-save-follow')`), true)
+  await click('[data-post="p2"] [data-p=save]')
+  await until(`document.querySelector('[data-post="p2"] [data-p=save-default]')`, 'series save panel')
+  assert.equal(await evaluate(`!!document.querySelector('[data-post="p2"] .g-save-follow')?.checked`), true)
+  await click('[data-post="p2"] [data-p=save-default]')
+  await waitFor(() => !!lastCall('POST', '/groups/gA1/posts/p2/save'), 'series default save with auto follow')
+  assert.equal(lastCall('POST', '/groups/gA1/posts/p2/save').body.enable_auto_follow, true)
+  // 详情弹窗：非连载（含 "false"）p1 无 #gd-follow；连载 p2 默认勾选 #gd-follow，取消勾选文件 #3 后
+  // 同时提交 selected_item_ids=['1','2']、expected_revision=3 与 enable_auto_follow=true
+  await click('[data-post="p1"] [data-p=detail]')
+  await until(`document.querySelector('#g-dlg [data-g=detail-save-default]')`, 'non-series detail opened')
+  assert.equal(await evaluate(`!document.querySelector('#gd-follow')`), true)
+  await click('#g-dlg [data-g=dlg-close]')
+  await dlgClosed('non-series detail closed')
+  delete state.gposts[0].card.is_series
+  await click('[data-post="p2"] [data-p=detail]')
+  await until(`document.querySelector('#gd-follow') && document.querySelector('#gd-tree input[data-id="3"]')`, 'detail tree and follow checkbox')
+  assert.equal(await evaluate(`document.querySelector('#gd-follow').checked`), true)
+  await evaluate(`document.querySelector('#gd-tree input[data-id="3"]').click()`)
+  const beforeDetailSave = calls.length
+  await click('#g-dlg [data-g=detail-save-default]')
+  await waitFor(() => calls.slice(beforeDetailSave).some(c => c.method === 'POST' && c.path === '/groups/gA1/posts/p2/save'), 'detail partial save with follow')
+  const detailSaveBody = lastCall('POST', '/groups/gA1/posts/p2/save').body
+  assert.equal(detailSaveBody.enable_auto_follow, true)
+  assert.deepEqual([...detailSaveBody.selected_item_ids].sort(), ['1', '2'])
+  assert.equal(detailSaveBody.expected_revision, 3)
+  await dlgClosed('detail partial save closed')
+  await waitFor(() => calls.slice(beforeDetailSave).some(c => c.method === 'GET' && c.path === '/groups/gA1/posts?sync=false'), 'detail refreshAfter done')
+  await new Promise(r => setTimeout(r, 80))
+  // P2-05 / R2-P1-04 / R2-P2-01：
+  // 1) 行内打开连载面板发 GET /posts?sync=false（纯本地不触发同步），请求未返回前锁定保存按钮；
+  //    关闭后重开，新请求先回 auto_follow=false，旧请求晚到返回 auto_follow=true 绝不覆盖最新未勾选状态
+  const origP2Saved = state.gposts[1].saved
+  const beforeInlineSync = calls.length
+  const releaseStaleInline = hold('GET', '/groups/gA1/posts?sync=false')
+  await click('[data-post="p2"] [data-p=save]')
+  await until(`document.querySelector('[data-post="p2"] [data-p=save-go]')`, 'inline panel rendered')
+  await waitFor(() => calls.slice(beforeInlineSync).some(c => c.method === 'GET' && c.path === '/groups/gA1/posts?sync=false'), 'inline local sync=false sent')
+  assert.equal(calls.slice(beforeInlineSync).some(c => c.method === 'GET' && c.path === '/groups/gA1/posts'), false)
+  assert.deepEqual(await evaluate(`[
+    document.querySelector('[data-post="p2"] [data-p=save-go]').disabled,
+    document.querySelector('[data-post="p2"] [data-p=save-default]').disabled,
+  ]`), [true, true])
+  // 关掉再重开，后端已变为 drive_id=3, auto_follow=false，新请求先返回解锁并同步为未勾选
+  state.gposts[1].saved = { ...origP2Saved, drive_id: 3, auto_follow: false }
+  await click('[data-post="p2"] [data-p=save]')
+  await click('[data-post="p2"] [data-p=save]')
+  await until(`document.querySelector('[data-post="p2"] .g-save-follow') && !document.querySelector('[data-post="p2"] .g-save-follow').checked && !document.querySelector('[data-post="p2"] [data-p=save-default]').disabled`, 'inline follow synced to false and unlocked')
+  // 放行旧请求（带 auto_follow=true）：乱序晚到响应必须被忽略，勾选框仍为未勾选
+  releaseStaleInline({ status: 200, body: { posts: [state.gposts[0], { ...state.gposts[1], saved: { ...origP2Saved, drive_id: 3, auto_follow: true } }], posts_ver: 1, warning: '' } })
+  await new Promise(r => setTimeout(r, 150))
+  assert.equal(await evaluate(`document.querySelector('[data-post="p2"] .g-save-follow').checked`), false)
+  const beforeInlineFalse = calls.length
+  await click('[data-post="p2"] [data-p=save-default]')
+  await waitFor(() => calls.slice(beforeInlineFalse).some(c => c.method === 'POST' && c.path === '/groups/gA1/posts/p2/save'), 'inline save with follow=false')
+  assert.equal(lastCall('POST', '/groups/gA1/posts/p2/save').body.enable_auto_follow, false)
+  await click('[data-post="p2"] [data-p=detail]')
+  await until(`document.querySelector('#gd-follow') && document.querySelector('#gd-tree input[data-id="1"]') && !document.querySelector('#gd-follow').checked`, 'detail follow synced to false')
+  const beforeDetailFalse = calls.length
+  await click('#g-dlg [data-g=detail-save-default]')
+  await waitFor(() => calls.slice(beforeDetailFalse).some(c => c.method === 'POST' && c.path === '/groups/gA1/posts/p2/save'), 'detail save with follow=false')
+  assert.equal(lastCall('POST', '/groups/gA1/posts/p2/save').body.enable_auto_follow, false)
+  await dlgClosed('detail follow=false closed')
+  // R2-P1-04：后台任务完成后 saved.auto_follow 变为 true，打开详情刷新台账后关闭，原卡片按钮同步变为「关闭追更」且点击发 enabled=false（绝不方向相反）
+  state.gposts[1].saved = { ...origP2Saved, drive_id: 3, auto_follow: true }
+  await click('[data-post="p2"] [data-p=detail]')
+  await until(`document.querySelector('#gd-follow') && document.querySelector('#gd-follow').checked`, 'detail synced to true')
+  await click('#g-dlg [data-g=dlg-close]')
+  await dlgClosed('detail true closed')
+  assert.equal(await text('[data-post="p2"] [data-p=follow]'), '关闭追更')
+  assert.equal(await evaluate(`document.querySelector('[data-post="p2"] [data-p=follow]').getAttribute('data-next-follow')`), '0')
+  const beforeFollowClick = calls.length
+  await click('[data-post="p2"] [data-p=follow]')
+  await waitFor(() => calls.slice(beforeFollowClick).some(c => c.method === 'PUT' && c.path === '/groups/gA1/posts/p2/auto-follow?enabled=false'), 'follow button matches text and sends false')
+  await waitFor(() => calls.slice(beforeFollowClick).some(c => c.method === 'GET' && c.path === '/groups/gA1/posts?sync=false'), 'follow refreshAfter done')
+  await new Promise(r => setTimeout(r, 80))
+
+  // R3-P2-03：未保存卡片 p1 在后台完成首次部分保存并开启追更后，打开详情刷新并关闭，卡片整组按钮完整同步（出现增量/关闭追更/清除已存，移除标记已存）；反向恢复未保存也同步移除
+  const origP1Saved = state.gposts[0].saved
+  assert.equal(await evaluate(`!!document.querySelector('[data-post="p1"] [data-p=mark]') && !document.querySelector('[data-post="p1"] [data-p=follow]')`), true)
+  state.gposts[0].saved = { saved: true, status: 'partial', saved_count: 1, total: 3, count_exact: true, drive_id: 3, target_label: '/影视', auto_follow: true }
+  await click('[data-post="p1"] [data-p=detail]')
+  await until(`document.querySelector('#gd-tree input[data-id="1"]')`, 'p1 detail loaded after save')
+  await click('#g-dlg [data-g=dlg-close]')
+  await dlgClosed('p1 detail closed after save')
+  assert.equal(await evaluate(`!document.querySelector('[data-post="p1"] [data-p=mark]') && !!document.querySelector('[data-post="p1"] [data-p=unmark]') && !!document.querySelector('[data-post="p1"] [data-p=inc]')`), true)
+  assert.equal(await text('[data-post="p1"] [data-p=follow]'), '关闭追更')
+  assert.equal(await evaluate(`document.querySelector('[data-post="p1"] [data-p=follow]').getAttribute('data-next-follow')`), '0')
+  state.gposts[0].saved = origP1Saved
+  await click('[data-post="p1"] [data-p=detail]')
+  await until(`document.querySelector('#gd-tree input[data-id="1"]')`, 'p1 detail loaded after clear')
+  await click('#g-dlg [data-g=dlg-close]')
+  await dlgClosed('p1 detail closed after clear')
+  assert.equal(await evaluate(`!!document.querySelector('[data-post="p1"] [data-p=mark]') && !document.querySelector('[data-post="p1"] [data-p=follow]') && !document.querySelector('[data-post="p1"] [data-p=inc]') && !document.querySelector('[data-post="p1"] [data-p=unmark]')`), true)
+
+  // R3-P2-04：行内手动切换复选框后不提交关闭，后台追更状态翻转为 true 后重开面板，仍重新触发加载锁并同步回 true
+  state.gposts[1].saved = { ...origP2Saved, drive_id: 3, auto_follow: false }
+  await click('[data-post="p2"] [data-p=save]')
+  await until(`document.querySelector('[data-post="p2"] .g-save-follow') && !document.querySelector('[data-post="p2"] [data-p=save-default]').disabled`, 'p2 inline ready before touch')
+  await setCheck('[data-post="p2"] .g-save-follow', true)
+  await setCheck('[data-post="p2"] .g-save-follow', false)
+  // 关闭面板（不提交）
+  await click('[data-post="p2"] [data-p=save]')
+  await until(`document.querySelector('[data-post="p2"] .g-save').classList.contains('hidden')`, 'p2 inline closed after touch')
+  // 后台状态变为 auto_follow=true，重开面板应重新锁定按钮并同步最新勾选值
+  state.gposts[1].saved = { ...origP2Saved, drive_id: 3, auto_follow: true }
+  const beforeReopen = calls.length
+  const releaseReopen = hold('GET', '/groups/gA1/posts?sync=false')
+  await click('[data-post="p2"] [data-p=save]')
+  await waitFor(() => calls.slice(beforeReopen).some(c => c.method === 'GET' && c.path === '/groups/gA1/posts?sync=false'), 'reopen sync=false sent')
+  assert.deepEqual(await evaluate(`[
+    document.querySelector('[data-post="p2"] [data-p=save-go]').disabled,
+    document.querySelector('[data-post="p2"] [data-p=save-default]').disabled,
+  ]`), [true, true])
+  releaseReopen()
+  await until(`document.querySelector('[data-post="p2"] .g-save-follow').checked && !document.querySelector('[data-post="p2"] [data-p=save-default]').disabled`, 'reopen synced true and unlocked')
+  await click('[data-post="p2"] [data-p=save]')
+  // R4-P2-03：行内刷新 GET /posts?sync=false 返回重建卡片按钮行时，正在进行中的「增量秒存」按钮必须保持禁用
+  const beforeBusyTest = calls.length
+  const releaseInc = hold('POST', '/groups/gA1/posts/p2/save-incremental')
+  const releaseSyncDuringInc = hold('GET', '/groups/gA1/posts?sync=false')
+  await click('[data-post="p2"] [data-p=inc]')
+  await waitFor(() => calls.slice(beforeBusyTest).some(c => c.method === 'POST' && c.path === '/groups/gA1/posts/p2/save-incremental'), 'inc request held')
+  assert.equal(await evaluate(`document.querySelector('[data-post="p2"] [data-p=inc]').disabled`), true)
+  await click('[data-post="p2"] [data-p=save]')
+  await waitFor(() => calls.slice(beforeBusyTest).some(c => c.method === 'GET' && c.path === '/groups/gA1/posts?sync=false'), 'sync during inc held')
+  releaseSyncDuringInc()
+  await until(`!document.querySelector('[data-post="p2"] [data-p=save-go]').disabled`, 'sync during inc finished')
+  assert.equal(await evaluate(`document.querySelector('[data-post="p2"] [data-p=inc]').disabled`), true)
+  releaseInc()
+  await until(`!document.querySelector('[data-post="p2"] [data-p=inc]').disabled`, 'inc finished and unlocked')
+  await click('[data-post="p2"] [data-p=save]')
+  // R5-P2-02：点击「增量秒存」请求未结束时切至群设置再返回资源列表（vseq 递增），按钮先保持禁用，请求完成后必须自动解锁
+  {
+    const beforeCrossView = calls.length
+    const releaseCrossInc = hold('POST', '/groups/gA1/posts/p2/save-incremental')
+    await click('[data-post="p2"] [data-p=inc]')
+    await waitFor(() => calls.slice(beforeCrossView).some(c => c.method === 'POST' && c.path === '/groups/gA1/posts/p2/save-incremental'), 'cross-view inc held')
+    await click('#g-views [data-view=settings]')
+    await until(`!!document.querySelector('#gs-def-path')`, 'switched to settings during inc')
+    await click('#g-views [data-view=posts]')
+    await until(`!!document.querySelector('[data-post="p2"] [data-p=inc]')`, 'returned to posts during inc')
+    assert.equal(await evaluate(`document.querySelector('[data-post="p2"] [data-p=inc]').disabled`), true)
+    releaseCrossInc()
+    await until(`!document.querySelector('[data-post="p2"] [data-p=inc]').disabled`, 'cross-view inc finished and unlocked')
+  }
+  state.gposts[1].saved = origP2Saved
   await click('#g-views [data-view=settings]')
   await until(`document.querySelector('#gs-def-path') && document.querySelector('[data-g=policy]') && !document.querySelector('[data-g=policy]').disabled`, 'settings reopened with saved default dir')
   assert.equal(await text('#gs-def-path'), '备用115 /影视/电影')
@@ -831,11 +989,14 @@ async function open (page) {
   await click('[data-g=local]')
   await until(`document.querySelector('#gs-picker-wrap').classList.contains('hidden') && document.querySelector('#gs-def-path').textContent === '备用115 /'`, 'save via local btn while picker open')
   assert.deepEqual(lastCall('PUT', '/groups/gA1/local-settings').body, {
-    remote_save_enabled: false, auto_seed: false, default_drive_id: 3, default_parent_id: '0', default_target_label: '/',
+    remote_save_enabled: false, remote_save_auto_follow: false, auto_seed: false, default_drive_id: 3, default_parent_id: '0', default_target_label: '/',
   })
 
-  // P1-02：保存请求进行期间锁定所有本机设置控件（含复选框、修改/清除/保存按钮），完成后解锁且不覆盖默认目录
+  // P1-02：保存请求进行期间锁定所有本机设置控件（含复选框、远程追更开关、修改/清除/保存按钮），完成后解锁且不覆盖默认目录
+  assert.equal(await evaluate(`document.querySelector('#gs-remote-follow').disabled`), true)
   await setCheck('#gs-remote', true)
+  assert.equal(await evaluate(`document.querySelector('#gs-remote-follow').disabled`), false)
+  await setCheck('#gs-remote-follow', true)
   {
     const release = hold('PUT', '/groups/gA1/local-settings')
     const mark = calls.length
@@ -843,14 +1004,16 @@ async function open (page) {
     await waitFor(() => calls.slice(mark).some(c => c.method === 'PUT' && c.path === '/groups/gA1/local-settings'), 'local put sent')
     assert.deepEqual(await evaluate(`[
       document.querySelector('#gs-remote').disabled,
+      document.querySelector('#gs-remote-follow').disabled,
       document.querySelector('#gs-seed').disabled,
       document.querySelector('[data-g=local]').disabled,
       document.querySelector('[data-g=def-pick]').disabled,
       document.querySelector('[data-g=def-clear]').disabled,
-    ]`), [true, true, true, true, true])
+    ]`), [true, true, true, true, true, true])
     release()
     await until(`document.querySelector('#gs-local-msg').textContent === '本机设置已保存' && !document.querySelector('#gs-remote').disabled`, 'toggle remote done and unlocked')
-    assert.deepEqual(lastCall('PUT', '/groups/gA1/local-settings').body, { remote_save_enabled: true, auto_seed: false })
+    assert.deepEqual(lastCall('PUT', '/groups/gA1/local-settings').body, { remote_save_enabled: true, remote_save_auto_follow: true, auto_seed: false })
+    assert.equal(await evaluate(`document.querySelector('#gs-remote-follow').disabled`), false)
     assert.equal(await text('#gs-def-path'), '备用115 /')
   }
 

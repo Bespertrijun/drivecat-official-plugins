@@ -89,8 +89,24 @@
     return p.then(function (v) { if (btn) btn.disabled = false; return v },
       function (err) { if (btn) btn.disabled = false; throw err })
   }
-  function started(task) {
-    DriveCat.toast('已开始秒存 ' + esc((task && task.total) || 0) + ' 个文件，可在「接收秒传」查看进度', 'success')
+  function busyKey(gid, pid, act) { return String(gid || '') + ':' + String(pid || '') + ':' + String(act || '') }
+  function isActBusy(gid, pid, act) { return !!((S.busyActs || {})[busyKey(gid, pid, act)] > 0) }
+  function applyBusyBtns(cardEl, gid, pid) {
+    if (!cardEl) return
+    RU.$all('[data-post-btns] [data-p]', cardEl).forEach(function (el) {
+      el.disabled = isActBusy(gid, pid, el.getAttribute('data-p'))
+    })
+  }
+  function syncBusyBtn(gid, pid, act) {
+    if (!root || S.gid !== gid || S.view !== 'posts') return
+    var curCard = RU.$all('[data-post]', root).filter(function (el) { return el.getAttribute('data-post') === pid })[0]
+    if (!curCard) return
+    var curBtn = $('[data-post-btns] [data-p="' + act + '"]', curCard)
+    if (curBtn) curBtn.disabled = isActBusy(gid, pid, act)
+  }
+  function started(task, followOn) {
+    DriveCat.toast('已开始秒存 ' + esc((task && task.total) || 0) + ' 个文件' +
+      (followOn ? '（完成后自动追更）' : '') + '，可在「接收秒传」查看进度', 'success')
     if (opts.onTask) opts.onTask(task)
   }
 
@@ -316,7 +332,7 @@
       (s.count_exact === false ? '（约）' : '') + '</span>'
   }
 
-  function postHtml(p) {
+  function postBtnsHtml(p) {
     var c = p.card && typeof p.card === 'object' ? p.card : {}
     var s = p.saved && typeof p.saved === 'object' ? p.saved : {}
     var g = cur()
@@ -324,14 +340,11 @@
     var mine = !!g && (g.role === 'owner' || author)
     var st = savedStatus(s)
     var saved = st !== 'unsaved'
-    var seeders = count(p.online_seeders)
-    var reports = count(p.invalid_reports)
-    var tags = (Array.isArray(c.tags) ? c.tags : []).map(function (t) { return '<span class="badge">#' + esc(t) + '</span>' }).join(' ')
-    var files = (Array.isArray(p.matched_files) ? p.matched_files : []).slice(0, 3)
-    var btns = '<button class="btn small primary" data-p="save">秒存</button>' +
+    return '<button class="btn small primary" data-p="save">秒存</button>' +
       '<button class="btn small" data-p="detail">详情 / 勾选秒存</button>' +
       (saved && st !== 'complete' ? '<button class="btn small primary" data-p="inc">增量秒存</button>' : '') +
-      (saved ? '<button class="btn small" data-p="follow">' + (s.auto_follow ? '关闭追更' : '开启追更') + '</button>' : '') +
+      (saved ? '<button class="btn small" data-p="follow" data-next-follow="' + (s.auto_follow ? '0' : '1') + '">' +
+        (s.auto_follow ? '关闭追更' : '开启追更') + '</button>' : '') +
       (saved ? '<button class="btn small" data-p="unmark">清除已存</button>' : '<button class="btn small" data-p="mark">标记已存</button>') +
       '<button class="btn small" data-p="report">' + (p.my_report ? '取消失效标记' : '标记失效') + '</button>' +
       (author && c.is_series ? '<button class="btn small" data-p="series-sync">同步更新</button>' +
@@ -339,20 +352,32 @@
       (author ? '<button class="btn small" data-p="edit">编辑</button><button class="btn small" data-p="files">更换文件</button>'
         : '<button class="btn small" data-p="claim">认领保种</button>') +
       (mine ? '<button class="btn small danger" data-p="delete">撤回</button>' : '')
+  }
+
+  function postHtml(p) {
+    var c = p.card && typeof p.card === 'object' ? p.card : {}
+    var s = p.saved && typeof p.saved === 'object' ? p.saved : {}
+    var st = savedStatus(s)
+    var saved = st !== 'unsaved'
+    var seeders = count(p.online_seeders)
+    var reports = count(p.invalid_reports)
+    var tags = (Array.isArray(c.tags) ? c.tags : []).map(function (t) { return '<span class="badge">#' + esc(t) + '</span>' }).join(' ')
+    var files = (Array.isArray(p.matched_files) ? p.matched_files : []).slice(0, 3)
+    var btns = postBtnsHtml(p)
     return '<div class="card" data-post="' + esc(p.post_id) + '">' +
       '<div class="card-head"><span class="card-title">#' + esc(p.seq) + ' ' + esc(c.title || '（无标题）') + '</span>' + savedBadge(s) +
       (seeders ? '<span class="badge ok">' + esc(seeders) + ' 人在线保种</span>' : '<span class="badge warn">暂无在线保种</span>') +
       (reports ? '<span class="badge err">' + esc(reports) + ' 人标记失效</span>' : '') + '</div>' +
       '<div class="meta"><span>' + esc(count(c.file_count)) + ' 个文件 · ' + esc(RU.fmtSize(count(c.total_size))) + '</span>' +
       '<span>r' + esc(p.revision) + '</span><span>更新于 ' + esc(RU.fmtTime(p.updated_at)) + '</span>' +
-      (saved && s.target_label ? '<span>上次存到 ' + esc(s.target_label) + '</span>' : '') +
-      (s.auto_follow ? '<span>追更中</span>' : '') + '</div>' +
+      (saved && s.target_label ? '<span data-saved-target>上次存到 ' + esc(s.target_label) + '</span>' : '') +
+      (s.auto_follow ? '<span data-follow-tag>追更中</span>' : '') + '</div>' +
       (tags ? '<div class="meta">' + tags + '</div>' : '') +
       (c.description ? '<div class="hint">' + esc(c.description) + '</div>' : '') +
       (files.length ? '<div class="meta" data-matched>命中文件：' + files.map(function (f) {
         return '<span class="mono">' + esc(f) + '</span>'
       }).join('') + '</div>' : '') +
-      '<div class="row end">' + btns + '</div><div class="g-save hidden"></div><div class="g-claim hidden"></div></div>'
+      '<div class="row end" data-post-btns>' + btns + '</div><div class="g-save hidden"></div><div class="g-claim hidden"></div></div>'
   }
 
   // 关键词 / 发布者 / 在线筛选交给后端（q / author / online_only）；本地只做「隐藏已存」
@@ -370,6 +395,7 @@
     box.innerHTML = shown.length ? shown.map(postHtml).join('')
       : '<div class="empty-state">' + (S.posts.length || filtering() ? '没有符合条件的资源'
         : '群里还没有资源。点上方「发布资源」选网盘文件发布，或「从已有分享发布」复用本机的普通分享。') + '</div>'
+    RU.$all('[data-post]', box).forEach(function (el) { applyBusyBtns(el, S.gid, el.getAttribute('data-post')) })
     DriveCat.resize()
   }
 
@@ -488,17 +514,144 @@
     }
   }
 
+  function isSeriesCard(post) {
+    return !!(post && post.card && post.card.is_series === true)
+  }
+
+  function defaultFollowChecked(saved) {
+    var s = saved && typeof saved === 'object' ? saved : {}
+    return s.drive_id != null ? s.auto_follow === true : true
+  }
+
+  function syncInlineFollow(box, post) {
+    if (!box || box.dataset.followTouched === '1') return
+    var cb = $('.g-save-follow', box)
+    if (cb) cb.checked = defaultFollowChecked(post && post.saved)
+  }
+
+  function setInlineSaveLocked(box, locked) {
+    if (!box) return
+    var def = defaultSaveUi(cur())
+    var goBtn = $('[data-p="save-go"]', box)
+    var defBtn = $('[data-p="save-default"]', box)
+    if (goBtn) goBtn.disabled = !!locked
+    if (defBtn) defBtn.disabled = !!locked || !def.ok
+  }
+
+  function syncCardSaved(pid, freshSaved) {
+    // R2-P1-04 / R3-P2-03：刷新台账时同步更新内存状态、整组操作按钮（复用 postBtnsHtml，不触碰 .g-save/.g-claim）、
+    // 追更/目标标签与已存徽标，保证首次保存前后及清除前后按钮集合与实际 PUT 方向完全一致
+    if (!freshSaved || typeof freshSaved !== 'object') return
+    var localPost = findPost(pid)
+    if (localPost) localPost.saved = freshSaved
+    var cardEl = RU.$all('[data-post]', root).filter(function (el) { return el.getAttribute('data-post') === pid })[0]
+    if (!cardEl) return
+    var btnRow = $('[data-post-btns]', cardEl)
+    if (btnRow && localPost) {
+      btnRow.innerHTML = postBtnsHtml(localPost)
+      applyBusyBtns(cardEl, S.gid, pid)
+    }
+    var saved = savedStatus(freshSaved) !== 'unsaved'
+    var followOn = freshSaved.auto_follow === true
+    var meta = $('.meta', cardEl)
+    if (meta) {
+      var targetTag = $('[data-saved-target]', meta)
+      if (saved && freshSaved.target_label) {
+        if (!targetTag) {
+          targetTag = document.createElement('span')
+          targetTag.setAttribute('data-saved-target', '')
+          meta.appendChild(targetTag)
+        }
+        targetTag.textContent = '上次存到 ' + String(freshSaved.target_label)
+      } else if (targetTag) {
+        targetTag.remove()
+      }
+      var tag = $('[data-follow-tag]', meta)
+      if (followOn && !tag) {
+        var sp = document.createElement('span')
+        sp.setAttribute('data-follow-tag', '')
+        sp.textContent = '追更中'
+        meta.appendChild(sp)
+      } else if (!followOn && tag) {
+        tag.remove()
+      }
+    }
+    var head = $('.card-head', cardEl)
+    if (head) {
+      var oldBadge = $('[data-saved]', head)
+      var html = savedBadge(freshSaved)
+      if (oldBadge) {
+        if (html) oldBadge.outerHTML = html
+        else oldBadge.remove()
+      } else if (html) {
+        var titleEl = $('.card-title', head)
+        if (titleEl) titleEl.insertAdjacentHTML('afterend', html)
+      }
+    }
+  }
+
   function toggleSave(cardEl, pid) {
     var box = $('.g-save', cardEl)
-    if (!box.classList.contains('hidden')) { box.classList.add('hidden'); return }
+    if (!box.classList.contains('hidden')) {
+      box.classList.add('hidden')
+      delete box.dataset.syncSeq
+      delete box.dataset.syncing
+      delete box.dataset.followTouched    // R3-P2-04：限定 followTouched 仅对当次打开有效，重开恢复同步与加载锁
+      return
+    }
     box.classList.remove('hidden')
+    var t = ticket()
+    var post = findPost(pid)
+    var isSeries = isSeriesCard(post)
+    var followChecked = defaultFollowChecked(post && post.saved)
     if (!S.pickers[pid]) {
       var def = defaultSaveUi(cur())
-      box.innerHTML = '<div class="g-pick"></div>' + def.hint +
+      var followHtml = isSeries
+        ? '<label class="row" style="margin-top:6px"><input type="checkbox" class="g-save-follow"' +
+          (followChecked ? ' checked' : '') + '> 有更新时自动追更（只存新增文件到同一目录）</label>'
+        : ''
+      box.innerHTML = '<div class="g-pick"></div>' + def.hint + followHtml +
         '<div class="row end">' +
         '<button class="btn" data-p="save-default" title="' + esc(def.tip) + '"' + (def.ok ? '' : ' disabled') + '>存到本群默认目录</button>' +
         '<button class="btn primary" data-p="save-go">秒存到选中目录</button></div>'
+      delete box.dataset.followTouched
+      var cb = $('.g-save-follow', box)
+      if (cb) {
+        cb.addEventListener('change', function () {
+          box.dataset.followTouched = '1'
+          if (box.dataset.syncing === '1') {
+            delete box.dataset.syncing
+            setInlineSaveLocked(box, false)
+          }
+        })
+      }
       S.pickers[pid] = RU.DirPicker($('.g-pick', box), {})
+    } else {
+      syncInlineFollow(box, post)
+    }
+    if (isSeries) {
+      // R2-P2-01 / R2-P1-04：显式传 sync=false 纯本地读取（不触发 Relay 同步），按请求序号与 DOM 实例防乱序覆盖，
+      // 刷新未完成前临时禁用提交按钮（用户手动点勾选框则立即解除），防止快速提交带出过期默认勾选
+      var seq = (S.inlineSyncSeq = (S.inlineSyncSeq || 0) + 1)
+      box.dataset.syncSeq = String(seq)
+      if (box.dataset.followTouched !== '1') {
+        box.dataset.syncing = '1'
+        setInlineSaveLocked(box, true)
+      }
+      api('GET', gp('/posts?sync=false', t.gid)).then(function (res) {
+        if (!live(t) || !box.isConnected || box.classList.contains('hidden') || box.dataset.syncSeq !== String(seq)) return
+        var fresh = arr(res, 'posts').filter(function (p) { return p && p.post_id === pid })[0]
+        if (fresh && fresh.saved && typeof fresh.saved === 'object') {
+          syncCardSaved(pid, fresh.saved)
+          syncInlineFollow(box, findPost(pid) || fresh)
+        }
+      }).catch(function () {}).then(function () {
+        if (!live(t) || !box.isConnected || box.classList.contains('hidden') || box.dataset.syncSeq !== String(seq)) return
+        if (box.dataset.syncing === '1') {
+          delete box.dataset.syncing
+          setInlineSaveLocked(box, false)
+        }
+      })
     }
     DriveCat.resize()
   }
@@ -515,8 +668,11 @@
       if (!t || !t.drive_id) { msg('请先选择网盘和目录', 'err'); return }
       body = { drive_id: t.drive_id, parent_id: t.parent_id, target_label: t.label || '' }
     }
+    var cardEl = btn && btn.closest ? btn.closest('[data-post]') : null
+    var followCb = cardEl ? $('.g-save-follow', cardEl) : null
+    if (followCb) body.enable_auto_follow = !!followCb.checked
     busy(btn, api('POST', gp(pidPath(pid, '/save'), t0.gid), body))
-      .then(function (task) { started(task); return refreshAfter(t0) }).catch(fail)
+      .then(function (task) { started(task, body.enable_auto_follow === true); return refreshAfter(t0) }).catch(fail)
   }
 
   // ── 资源详情：目录树勾选秒存（GET /posts/{pid} → POST /posts/{pid}/save + selected_*） ──
@@ -525,18 +681,44 @@
     var t = ticket()
     var post = findPost(pid)
     var title = post ? '#' + post.seq + ' ' + ((post.card || {}).title || '（无标题）') : '资源详情'
+    var isSeries = isSeriesCard(post)
+    var followChecked = defaultFollowChecked(post && post.saved)
+    var followHtml = isSeries
+      ? '<label class="row" style="margin-top:6px"><input type="checkbox" id="gd-follow"' +
+        (followChecked ? ' checked' : '') + '> 有更新时自动追更（只追未来新增文件，不补存未勾选项）</label>'
+      : ''
     var def = defaultSaveUi(cur())
     dialog(esc(title),
       '<div id="gd-info" class="hint">加载文件清单中…</div><div id="gd-tree" class="rf-tree"></div>' +
       '<div class="row"><label class="row"><input type="checkbox" id="gd-all" checked> 全选</label>' +
-      '<span class="hint" id="gd-count"></span></div><div id="gd-pick"></div>' + def.hint,
+      '<span class="hint" id="gd-count"></span></div><div id="gd-pick"></div>' + def.hint + followHtml,
       '<button class="btn" data-g="detail-save-default" title="' + esc(def.tip) + '"' + (def.ok ? '' : ' disabled') + '>存到本群默认目录</button>' +
       '<button class="btn primary" data-g="detail-save">秒存勾选项到选中目录</button>')
     var dt = dlgTicket()             // P2-06：dialog() 已递增代次，票据必须在其后记录
-    S.trees = { kind: 'detail', gid: t.gid, pid: pid, tree: null, picker: RU.DirPicker($('#gd-pick', root), {}) }
+    S.trees = {
+      kind: 'detail', gid: t.gid, pid: pid, revision: null, followTouched: false,
+      tree: null, picker: RU.DirPicker($('#gd-pick', root), {}),
+    }
+    var gdFollow = $('#gd-follow', root)
+    if (gdFollow) {
+      gdFollow.addEventListener('change', function () {
+        if (S.trees.kind === 'detail' && S.trees.pid === pid) S.trees.followTouched = true
+      })
+    }
     api('GET', gp(pidPath(pid), t.gid)).then(function (d) {
       var st = S.trees
       if (!dlgLive(dt) || st.kind !== 'detail' || st.pid !== pid) return
+      // P1-05：记录详情实际展示的清单 revision，部分勾选提交时传 expected_revision 防升版误跳过
+      st.revision = (d && typeof d.revision === 'number' && Number.isInteger(d.revision) && d.revision >= 1)
+        ? d.revision : null
+      // P2-05 / R2-P1-04：用详情接口带回的最新台账同步复选框与卡片按钮状态（用户已手动切换时不覆盖复选框）
+      if (d && d.saved && typeof d.saved === 'object') {
+        syncCardSaved(pid, d.saved)
+        if (!st.followTouched) {
+          var fcb = $('#gd-follow', root)
+          if (fcb) fcb.checked = defaultFollowChecked(d.saved)
+        }
+      }
       var items = (d && Array.isArray(d.items) ? d.items : []).filter(function (i) {
         return i && i.id != null && typeof i.path === 'string'
       }).map(function (i) { return { id: String(i.id), path: i.path, size: count(i.size), has_preid: !!i.has_preid } })
@@ -572,12 +754,18 @@
       if (!t || !t.drive_id) { dlgMsg('请先选择网盘和目录', 'err'); return }
       body = { drive_id: t.drive_id, parent_id: t.parent_id, target_label: t.label || '' }
     }
-    if (!d.tree.allSelected()) { body.selected_item_ids = ids; body.selected_empty_dirs = dirs }   // 全选时不传子集
+    if (!d.tree.allSelected()) {
+      body.selected_item_ids = ids
+      body.selected_empty_dirs = dirs
+      if (typeof d.revision === 'number' && d.revision >= 1) body.expected_revision = d.revision
+    }   // 全选时不传子集
+    var followCb = $('#gd-follow', root)
+    if (followCb) body.enable_auto_follow = !!followCb.checked
     var t0 = ticket()
     var dt = dlgTicket()             // P2-06：只有发起请求的那个弹窗仍在时才关闭 / 写提示
     busy(btn, api('POST', gp(pidPath(d.pid, '/save'), d.gid), body)).then(function (task) {
       if (dlgLive(dt)) closeDialog()
-      started(task)                  // 任务已在后端创建：提示照常
+      started(task, body.enable_auto_follow === true)   // 任务已在后端创建：提示照常
       return refreshAfter(t0)
     }).catch(function (err) { if (dlgLive(dt)) dlgMsg(err.message, 'err') })
   }
@@ -835,13 +1023,16 @@
     if (act === 'files') return openFiles(pid)
     if (act === 'claim') return toggleClaim(cardEl, pid)
     if (act === 'claim-go') return startClaim(pid, btn)
+    if (act === 'auto-sync') return openSyncConfig(pid, btn)
+    if (isActBusy(t0.gid, pid, act)) return
     if (act === 'series-sync') {
       job = api('POST', base + '/sync').then(function () { DriveCat.toast('已同步更新', 'success'); if (live(t0)) loadAlerts() })
-    } else if (act === 'auto-sync') {
-      return openSyncConfig(pid, btn)
     } else if (act === 'inc') job = api('POST', base + '/save-incremental', {}).then(started)
     else if (act === 'follow') {
-      job = api('PUT', base + '/auto-follow?enabled=' + (!s.auto_follow)).then(function (r) {
+      var nextFollow = btn && btn.hasAttribute('data-next-follow')
+        ? btn.getAttribute('data-next-follow') === '1'
+        : !s.auto_follow
+      job = api('PUT', base + '/auto-follow?enabled=' + nextFollow).then(function (r) {
         DriveCat.toast(r.auto_follow ? '已开启追更：有新文件时自动存到上次的目录' : '已关闭追更', 'success')
       })
     } else if (act === 'mark') job = api('POST', base + '/saved')
@@ -851,7 +1042,24 @@
       if (!window.confirm('撤回后群友就看不到这个资源了，已存到网盘的文件不受影响。确定撤回？')) return
       job = api('DELETE', base)
     } else return
-    busy(btn, job).then(function () { return refreshAfter(t0) }).catch(fail)
+    // R4-P2-03：按 (gid, pid, act) 登记忙碌态，syncCardSaved() 重建按钮行时保留禁用，避免异步中重复点击
+    S.busyActs = S.busyActs || Object.create(null)
+    var bkey = busyKey(t0.gid, pid, act)
+    S.busyActs[bkey] = (S.busyActs[bkey] || 0) + 1
+    function releaseBusy() {
+      var left = (S.busyActs[bkey] || 0) - 1
+      if (left > 0) S.busyActs[bkey] = left
+      else delete S.busyActs[bkey]
+      // R5-P2-02：切走子页再切回时 vseq 已递增，仍需按最新计数同步当前同群同帖按钮禁用态；refreshAfter(t0) 仍受 live(t0) 保护
+      syncBusyBtn(t0.gid, pid, act)
+    }
+    busy(btn, job).then(function () {
+      releaseBusy()
+      return refreshAfter(t0)
+    }, function (err) {
+      releaseBusy()
+      fail(err)
+    })
   }
 
   // ── 认领保种 / 我的保种 / 群告警 ──
@@ -1158,6 +1366,10 @@
     var g = cur()
     var has = hasDefaultTarget(g)
     var unavailable = has && g.default_drive_available === false
+    var remoteEl = $('#gs-remote', root)
+    var remoteOn = remoteEl ? remoteEl.checked : !!(g && g.remote_save_enabled)
+    var rfEl = $('#gs-remote-follow', root)
+    if (rfEl) rfEl.disabled = S.localBusy || !remoteOn
     var html = ''
     if (has) {
       html += (unavailable ? '<span class="badge warn">网盘不可用</span>' : '<span class="badge ok">已设置</span>') +
@@ -1168,8 +1380,6 @@
       }
       html += '<button class="btn small danger" data-g="def-clear">清除</button>'
     } else {
-      var remoteEl = $('#gs-remote', root)
-      var remoteOn = remoteEl ? remoteEl.checked : !!(g && g.remote_save_enabled)
       html += '<span class="badge' + (remoteOn ? ' warn' : '') + '">未设置</span>' +
         '<span class="hint">' + (remoteOn
           ? '已开启远程秒存，需设置默认目录后 Bot 的 /save 才能生效'
@@ -1232,6 +1442,10 @@
       field('我在群里的昵称（最多 ' + LIM.nick + ' 字）', '<div class="inline">' + input('gs-nick', g.nickname, ' maxlength="' + LIM.nick + '"') +
         '<button class="btn" data-g="nick">保存</button></div>') +
       check('gs-remote', '允许远程秒存（群主 Bot 收到你的 /save 后，存到本群默认目录）', g.remote_save_enabled) +
+      '<div style="margin-left:22px">' +
+      check('gs-remote-follow', '远程 /save 连载资源时自动开启追更（仅连载生效）', g.remote_save_auto_follow,
+        g.remote_save_enabled ? '' : ' disabled') +
+      '</div>' +
       check('gs-seed', '秒存完自动保种（帮群友接力应答 115 校验）', g.auto_seed) +
       '<label class="field">本群默认秒存目录</label>' +
       '<div id="gs-def-status" class="row" style="margin-top:4px"></div>' +
@@ -1312,7 +1526,7 @@
     })
   }
 
-  var LOCAL_KEYS = ['remote_save_enabled', 'auto_seed', 'default_drive_id', 'default_drive_name',
+  var LOCAL_KEYS = ['remote_save_enabled', 'remote_save_auto_follow', 'auto_seed', 'default_drive_id', 'default_drive_name',
     'default_drive_available', 'default_parent_id', 'default_target_label']
   var DIR_KEYS = ['default_drive_id', 'default_drive_name', 'default_drive_available',
     'default_parent_id', 'default_target_label']
@@ -1339,8 +1553,12 @@
 
   function setLocalDisabled(flag) {
     S.localBusy = !!flag
-    RU.$all('#gs-remote, #gs-seed, [data-g="local"], [data-g="def-pick"], [data-g="def-save"], [data-g="def-cancel"], [data-g="def-clear"]', root)
+    RU.$all('#gs-remote, #gs-remote-follow, #gs-seed, [data-g="local"], [data-g="def-pick"], [data-g="def-save"], [data-g="def-cancel"], [data-g="def-clear"]', root)
       .forEach(function (el) { el.disabled = S.localBusy })
+    if (!S.localBusy) {
+      var rf = $('#gs-remote-follow', root)
+      if (rf) rf.disabled = !on('gs-remote')
+    }
     if (S.defaultPicker && typeof S.defaultPicker.setDisabled === 'function') S.defaultPicker.setDisabled(S.localBusy)
   }
 
@@ -1350,7 +1568,11 @@
     var g = cur()
     if (!g) return
     var wantDir = !!(includeDir || S.defaultPickerOpen)
-    var body = { remote_save_enabled: on('gs-remote'), auto_seed: on('gs-seed') }
+    var body = {
+      remote_save_enabled: on('gs-remote'),
+      remote_save_auto_follow: on('gs-remote-follow'),
+      auto_seed: on('gs-seed'),
+    }
     var picked = null
     if (wantDir) {
       picked = S.defaultPicker && S.defaultPicker.get()

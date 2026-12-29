@@ -19,6 +19,7 @@ import aiohttp
 
 from rapid_codec import entries_to_items, looks_like_codes, parse_codes
 from rapid_common import HostTooOld, UserError, file_pickcode, host_method, is_auth_error, require_115_drive
+import rapid_group_crypto as gc
 from rapid_crypto import (
     LINK_ERRORS,
     PREID_RANGE,
@@ -28,6 +29,7 @@ from rapid_crypto import (
     decrypt_manifest,
     derive_keys,
     is_int,
+    is_sha1_lower,
     normalize_password,
     parse_link,
     validate_manifest,
@@ -118,6 +120,10 @@ class ReceiveService:
         self._dirty: set = set()
         self._index_dirty = False
         self._queue: "asyncio.Queue[str]" = asyncio.Queue()
+        self._enqueued: set = set()                     # R3-P1-01：已在队列中的 task_id 去重，防 cancel→retry 重复入队
+        self._cancel_notified: set = set()              # R4-P1-01：取消终态只向 groups 通知一次（防重复）
+        self._inflight_creates: Dict[Tuple[str, str], int] = {}       # R4-P1-03：尚未建成任务的同帖在途创建计数
+        self._inflight_manual_saves: Dict[Tuple[str, str], int] = {}  # R4-P1-02：等待清单中的同帖手动保存计数
         self._worker_task: Optional[asyncio.Task] = None
         self._saver_task: Optional[asyncio.Task] = None
         self._current: Optional[asyncio.Task] = None
@@ -139,6 +145,8 @@ class ReceiveService:
                 task["status"] = "interrupted"
                 task["message"] = "DriveCat 或插件重启，任务已中断，点「继续」可接着处理"
                 task["current"] = []
+                changed = True
+            if task.pop("cancel_requested", None) is not None:
                 changed = True
             self.tasks[task["id"]] = task
         if changed:
@@ -409,7 +417,7 @@ class ReceiveService:
         self._items[task_id] = {"items": task_items, "empty_dirs": list(empty_dirs)}
         self._prune()
         self._touch(task, now=True)
-        await self._queue.put(task_id)
+        await self._enqueue(task_id)
         return self.public_task(task, include_items=False)
 
     async def create_group_task(self, *, group_id: str, post_id: str, drive_id: int, parent_id: str,
@@ -417,7 +425,11 @@ class ReceiveService:
                                 selected_empty_dirs: Optional[List[str]] = None,
                                 exclude_sha1s: Optional[Iterable[str]] = None,
                                 preloaded: Optional[Any] = None,
-                                auto_follow: bool = False) -> Dict[str, Any]:
+                                auto_follow: bool = False,
+                                enable_auto_follow: Optional[bool] = None,
+                                expected_revision: Optional[int] = None,
+                                remote_default_follow: bool = False,
+                                expected_clear_gen: Optional[int] = None) -> Dict[str, Any]:
         """从群帖子建接收任务（GROUPS_PROTOCOL.md §9.5 / §9.6）。
 
         清单由 GroupService.load_manifest 拉取、解密并校验（卡片 / 清单一致、防回滚）；
@@ -428,87 +440,190 @@ class ReceiveService:
         """
         if self.groups is None:
             raise UserError("群组功能未启用，无法从群组秒存")
+        # R2-P2-03：在写入任何元数据前先完成同步身份与帖子 ID 合法性校验，避免非法请求污染 group_saved_meta.json
+        if not isinstance(group_id, str) or group_id not in getattr(self.groups, "groups", {}):
+            raise UserError("群不存在或已移除", 404)
+        if not gc.is_ident(post_id):
+            raise UserError("帖子 ID 不合法")
         drive_info = require_115_drive(self.ctx, drive_id)
-        info = manifest = None
-        if isinstance(preloaded, tuple) and len(preloaded) == 2:
-            p_info, p_manifest = preloaded
-            if (isinstance(p_info, dict) and isinstance(p_manifest, dict)
-                    and p_info.get("post_id") == post_id and is_int(p_info.get("revision"))
-                    and p_info["revision"] >= self.groups.known_revision(group_id, post_id)
-                    and isinstance(p_manifest.get("items"), list)
-                    and isinstance(p_manifest.get("empty_dirs"), list)):
-                info, manifest = p_info, p_manifest
-        if info is None or manifest is None:
-            info, manifest = await self.groups.load_manifest(group_id, post_id)
-        items = list(manifest["items"])
-        empty_dirs = list(manifest["empty_dirs"])
-        if selected_item_ids is not None:
-            wanted = {str(i) for i in selected_item_ids}
-            items = [i for i in items if i["id"] in wanted]
-            if selected_empty_dirs is None:
+        if expected_revision is not None and selected_item_ids is not None:
+            known_rev = self.groups.known_revision(group_id, post_id)
+            if known_rev > 0 and known_rev != expected_revision:
+                raise UserError(
+                    f"资源已更新到第 {known_rev} 版（当前勾选基于第 {expected_revision} 版），请重新打开详情确认勾选",
+                    409,
+                )
+        # P1-02 / P1-03 / P1-04 / R2-P1-05 / R4-P1-02 / R4-P1-03：在首次可能让出执行权（load_manifest）之前
+        # 同步登记同帖在途创建与手动保存计数、捕获单帖 clear_gen 并分配单调递增 intent_gen
+        ledger = getattr(self.groups, "ledger", None)
+        post_key = (group_id, post_id)
+        clear_gen = (
+            expected_clear_gen if expected_clear_gen is not None
+            else (ledger.clear_gen(group_id, post_id) if ledger is not None else 0)
+        )
+        need_intent_gen = (not auto_follow) or (enable_auto_follow is not None)
+        self._inflight_creates[post_key] = self._inflight_creates.get(post_key, 0) + 1
+        if not auto_follow:
+            self._inflight_manual_saves[post_key] = self._inflight_manual_saves.get(post_key, 0) + 1
+        intent_gen: Optional[int] = None
+        registered = False
+        try:
+            intent_gen = ledger.next_intent_gen(group_id, post_id) if (ledger is not None and need_intent_gen) else None
+            info = manifest = None
+            if isinstance(preloaded, tuple) and len(preloaded) == 2:
+                p_info, p_manifest = preloaded
+                if (isinstance(p_info, dict) and isinstance(p_manifest, dict)
+                        and p_info.get("post_id") == post_id and is_int(p_info.get("revision"))
+                        and p_info["revision"] >= self.groups.known_revision(group_id, post_id)
+                        and isinstance(p_manifest.get("items"), list)
+                        and isinstance(p_manifest.get("empty_dirs"), list)):
+                    info, manifest = p_info, p_manifest
+            if info is None or manifest is None:
+                info, manifest = await self.groups.load_manifest(group_id, post_id)
+            # P1-05：详情弹窗部分勾选必须绑定看到的清单 revision，防止弹窗打开后升版把新增文件误记为「主动跳过」
+            if expected_revision is not None and selected_item_ids is not None and info["revision"] != expected_revision:
+                raise UserError(
+                    f"资源已更新到第 {info['revision']} 版（当前勾选基于第 {expected_revision} 版），请重新打开详情确认勾选",
+                    409,
+                )
+            all_manifest_items = list(manifest["items"])
+            items = list(all_manifest_items)
+            empty_dirs = list(manifest["empty_dirs"])
+            wanted: set = set()
+            if selected_item_ids is not None:
+                wanted = {str(i) for i in selected_item_ids}
+                items = [i for i in items if i["id"] in wanted]
+                if selected_empty_dirs is None:
+                    empty_dirs = []
+            if selected_empty_dirs is not None:
+                wanted_dirs = set(selected_empty_dirs)
+                empty_dirs = [d for d in empty_dirs if d in wanted_dirs]
+            if exclude_sha1s is not None:
+                seen = {str(s).lower() for s in exclude_sha1s}
+                items = [i for i in items if i["sha1"] not in seen]
                 empty_dirs = []
-        if selected_empty_dirs is not None:
-            wanted_dirs = set(selected_empty_dirs)
-            empty_dirs = [d for d in empty_dirs if d in wanted_dirs]
-        if exclude_sha1s is not None:
-            seen = {str(s).lower() for s in exclude_sha1s}
-            items = [i for i in items if i["sha1"] not in seen]
-            empty_dirs = []
-        if not items and not empty_dirs:
-            raise UserError("没有需要秒存的文件" if exclude_sha1s is not None else "没有选中任何文件")
+            if not items and not empty_dirs:
+                raise UserError("没有需要秒存的文件" if exclude_sha1s is not None else "没有选中任何文件")
 
-        card = info.get("card") or {}
-        task_id = secrets.token_hex(8)
-        now = int(time.time())
-        task = {
-            "id": task_id,
-            "kind": "group",
-            "title": card.get("title") or manifest.get("title", ""),
-            "status": "queued",
-            "message": "",
-            "created_at": now,
-            "updated_at": now,
-            "started_at": None,
-            "finished_at": None,
-            "target": {"drive_id": drive_id, "drive_name": drive_info.get("name", ""),
-                       "parent_id": str(parent_id or "0"), "label": target_label or ""},
-            "total": len(items),
-            "total_size": sum(i["size"] for i in items),
-            "current": [],
-            "warnings": [],
-            "counts": {},
-            "source": {"kind": "group", "group_id": group_id, "post_id": post_id,
-                       "revision": info["revision"], "total_items": len(manifest["items"]),
-                       # 2.6 ①：绑定创建时的群身份代次，覆盖导入换身份后禁止旧任务继续或回写新身份台账/保种
-                       "identity_epoch": self.groups.identity_epoch(group_id),
-                       # 2.6 ⑪：同时绑定不可复用的本地身份标识与成员 ID，退群 + forget 后重新加入同群代次归零也无法复用
-                       "identity_id": self.groups.identity_id(group_id),
-                       "member_id": (self.groups.groups.get(group_id) or {}).get("member_id")},
-            # 2.13：自动追更任务单独计入 MAX_AUTO_TASKS 历史池，不挤占手动接收的 MAX_TASKS 条历史
-            "auto_follow": bool(auto_follow),
-        }
-        task_items = [
-            {"id": i["id"], "path": i["path"], "size": i["size"], "sha1": i["sha1"],
-             "preid": i.get("preid", ""), "status": "pending", "message": "", "file_id": ""}
-            for i in items
-        ]
-        self.tasks[task_id] = task
-        self._items[task_id] = {"items": task_items, "empty_dirs": empty_dirs}
-        self._prune()
-        self._touch(task, now=True)
-        await self._queue.put(task_id)
-        return self.public_task(task, include_items=False)
+            # P2-01：手动保存（非自动追更、非增量）传满所有文件 ID 与省略 selected_item_ids 等价视为全选；
+            # 决策 2A：非全选且同时勾了自动追更时，按内容 SHA1 去重记录未勾选旧文件到 skipped_sha1s（同 SHA1 副本视为同一内容）
+            all_item_ids = {str(i["id"]) for i in all_manifest_items if "id" in i}
+            is_full_selection = (
+                not auto_follow
+                and exclude_sha1s is None
+                and (selected_item_ids is None or (bool(all_item_ids) and all_item_ids.issubset(wanted)))
+            )
+            unselected_sha1s: List[str] = []
+            if not is_full_selection and selected_item_ids is not None and enable_auto_follow is True:
+                selected_sha1s = {i["sha1"] for i in items if is_sha1_lower(i.get("sha1"))}
+                all_sha1s = {i["sha1"] for i in all_manifest_items if is_sha1_lower(i.get("sha1"))}
+                unselected_sha1s = sorted(all_sha1s - selected_sha1s)
+
+            card = info.get("card") or {}
+            task_id = secrets.token_hex(8)
+            now = int(time.time())
+            source: Dict[str, Any] = {
+                "kind": "group", "group_id": group_id, "post_id": post_id,
+                "revision": info["revision"], "total_items": len(manifest["items"]),
+                # 2.6 ①：绑定创建时的群身份代次，覆盖导入换身份后禁止旧任务继续或回写新身份台账/保种
+                "identity_epoch": self.groups.identity_epoch(group_id),
+                # 2.6 ⑪：同时绑定不可复用的本地身份标识与成员 ID，退群 + forget 后重新加入同群代次归零也无法复用
+                "identity_id": self.groups.identity_id(group_id),
+                "member_id": (self.groups.groups.get(group_id) or {}).get("member_id"),
+                # P1-04：绑定创建时的单帖 clear_gen，clear() 后旧任务不可回写复活台账
+                "clear_gen": clear_gen,
+            }
+            if not auto_follow and intent_gen is not None:
+                source["target_gen"] = intent_gen
+            if enable_auto_follow is not None:
+                source["enable_auto_follow"] = bool(enable_auto_follow)
+                if intent_gen is not None:
+                    source["auto_follow_gen"] = intent_gen
+                if remote_default_follow:
+                    source["remote_default_follow"] = True
+            if is_full_selection:
+                source["full_selection"] = True
+                if intent_gen is not None:
+                    source["selection_gen"] = intent_gen
+            elif unselected_sha1s:
+                source["skipped_sha1s"] = unselected_sha1s
+                if intent_gen is not None:
+                    source["selection_gen"] = intent_gen
+            task = {
+                "id": task_id,
+                "kind": "group",
+                "title": card.get("title") or manifest.get("title", ""),
+                "status": "queued",
+                "message": "",
+                "created_at": now,
+                "updated_at": now,
+                "started_at": None,
+                "finished_at": None,
+                "target": {"drive_id": drive_id, "drive_name": drive_info.get("name", ""),
+                           "parent_id": str(parent_id or "0"), "label": target_label or ""},
+                "total": len(items),
+                "total_size": sum(i["size"] for i in items),
+                "current": [],
+                "warnings": [],
+                "counts": {},
+                "source": source,
+                # 2.13：自动追更任务单独计入 MAX_AUTO_TASKS 历史池，不挤占手动接收的 MAX_TASKS 条历史
+                "auto_follow": bool(auto_follow),
+            }
+            task_items = [
+                {"id": i["id"], "path": i["path"], "size": i["size"], "sha1": i["sha1"],
+                 "preid": i.get("preid", ""), "status": "pending", "message": "", "file_id": ""}
+                for i in items
+            ]
+            self.tasks[task_id] = task
+            self._items[task_id] = {"items": task_items, "empty_dirs": empty_dirs}
+            registered = True
+            self._prune()
+            self._touch(task, now=True)
+            await self._enqueue(task_id)
+            return self.public_task(task, include_items=False)
+        finally:
+            rem = self._inflight_creates.get(post_key, 0) - 1
+            if rem > 0:
+                self._inflight_creates[post_key] = rem
+            else:
+                self._inflight_creates.pop(post_key, None)
+            if not auto_follow:
+                mrem = self._inflight_manual_saves.get(post_key, 0) - 1
+                if mrem > 0:
+                    self._inflight_manual_saves[post_key] = mrem
+                else:
+                    self._inflight_manual_saves.pop(post_key, None)
+            if not registered:
+                # R3-P2-02 / R4-P1-03：仅当不再有任何其他在途请求、任务或台账时才回收未用的元数据条目
+                if ledger is not None and intent_gen is not None and hasattr(ledger, "release_unused_intent"):
+                    ledger.release_unused_intent(group_id, post_id, intent_gen)
+                # R4-P1-02：若手动请求创建失败导致此前延后的自动追更仍在等待 pending_revision，立即恢复补追
+                if not auto_follow and self.groups is not None:
+                    sync = getattr(self.groups, "sync", None)
+                    if sync is not None and hasattr(sync, "schedule_pending_if_idle"):
+                        sync.schedule_pending_if_idle(group_id, post_id)
+
+    def _is_protected_recoverable(self, task: Dict[str, Any]) -> bool:
+        """R5-P1-02：仍承担部分勾选跳过保护的可恢复手动任务不参与历史池自动淘汰（与 R5-P1-01 共用判定）。"""
+        if self.groups is None or task.get("kind") != "group" or task.get("auto_follow"):
+            return False
+        sync = getattr(self.groups, "sync", None)
+        check = getattr(sync, "is_blocking_recoverable_manual_save", None)
+        return bool(check(task)) if callable(check) else False
 
     def _prune(self) -> None:
         """淘汰最早结束的历史任务。2.13：手动接收（含普通分享）与自动追更分两个池子各自限额：
-        手动池 MAX_TASKS 条、自动追更池 MAX_AUTO_TASKS 条；进行中的任务从不淘汰。
+        手动池 MAX_TASKS 条、自动追更池 MAX_AUTO_TASKS 条；进行中的任务及仍承担部分勾选跳过保护的可恢复手动任务从不淘汰。
         旧版本落盘的任务没有 auto_follow 字段，按手动任务计。"""
         for auto, limit in ((False, MAX_TASKS), (True, MAX_AUTO_TASKS)):
             pool = [t for t in self.tasks.values() if bool(t.get("auto_follow")) is auto]
             if len(pool) <= limit:
                 continue
             finished = sorted(
-                (t for t in pool if t.get("status") not in ACTIVE_TASK_STATES),
+                (t for t in pool
+                 if t.get("status") not in ACTIVE_TASK_STATES
+                 and (auto or not self._is_protected_recoverable(t))),
                 key=lambda t: t.get("created_at", 0),
             )
             for task in finished[: len(pool) - limit]:
@@ -518,8 +633,23 @@ class ReceiveService:
         self.tasks.pop(task_id, None)
         self._items.pop(task_id, None)
         self._dirty.discard(task_id)
+        self._cancel_notified.discard(task_id)
         self.store.delete(f"{TASK_DIR}/{safe_name(task_id)}.json")
         self._index_dirty = True
+
+    def _notify_group_cancelled(self, task: Dict[str, Any]) -> None:
+        """R4-P1-01：排队取消 / 协程首步前取消不会走 _run_task finally，统一触发一次群组取消回调持久化取消版本。"""
+        if task.get("kind") != "group" or self.groups is None:
+            return
+        tid = task.get("id")
+        if not isinstance(tid, str) or tid in self._cancel_notified:
+            return
+        self._cancel_notified.add(tid)
+        data = self._items.get(tid) or {}
+        try:
+            self.groups.record_saved(task, data.get("items") or [])
+        except Exception as exc:  # noqa: BLE001 - 回调失败不能影响取消终态
+            self.log.warning(f"[RapidUpload] 通知群组任务取消失败: {type(exc).__name__}: {exc}")
 
     def public_task(self, task: Dict[str, Any], include_items: bool = True) -> Dict[str, Any]:
         out = {k: v for k, v in task.items() if k != "source"}
@@ -551,6 +681,12 @@ class ReceiveService:
             raise UserError("任务不存在", 404)
         return task
 
+    async def _enqueue(self, task_id: str) -> None:
+        if task_id in self._enqueued:
+            return
+        self._enqueued.add(task_id)
+        await self._queue.put(task_id)
+
     async def retry(self, task_id: str) -> Dict[str, Any]:
         task = self.get_task(task_id)
         if task["status"] in ACTIVE_TASK_STATES:
@@ -568,8 +704,10 @@ class ReceiveService:
         task["status"] = "queued"
         task["message"] = ""
         task["warnings"] = []
+        task.pop("cancel_requested", None)              # R3-P1-01：重试前清掉临时取消标记
+        self._cancel_notified.discard(task_id)
         self._touch(task, now=True)
-        await self._queue.put(task_id)
+        await self._enqueue(task_id)
         return self.public_task(task, include_items=False)
 
     async def cancel(self, task_id: str) -> Dict[str, Any]:
@@ -577,11 +715,23 @@ class ReceiveService:
         if task["status"] == "queued":
             task["status"] = "cancelled"
             task["message"] = "已取消"
+            task["finished_at"] = int(time.time())
+            task.pop("cancel_requested", None)          # R3-P1-01：直接进入终态，不遗留临时取消标记
             self._touch(task, now=True)
+            self._notify_group_cancelled(task)          # R4-P1-01：排队取消也持久化追更取消版本
         elif task["status"] == "running" and self._current_id == task_id and self._current is not None:
             task["cancel_requested"] = True
             self._current.cancel()
             await asyncio.gather(self._current, return_exceptions=True)
+            # R2-P1-06 / R4-P1-01：若在 _run_task 首个执行步之前被取消，其 finally 不会运行，这里补齐终态并通知一次
+            if task.get("status") != "cancelled":
+                task["status"] = "cancelled"
+                task["message"] = "已取消"
+                task["current"] = []
+                task["finished_at"] = int(time.time())
+                task.pop("cancel_requested", None)
+                self._touch(task, now=True)
+            self._notify_group_cancelled(task)
         return self.public_task(task, include_items=False)
 
     def cancel_group_tasks(self, gid: str) -> int:
@@ -628,17 +778,32 @@ class ReceiveService:
         task = self.get_task(task_id)
         if task["status"] in ACTIVE_TASK_STATES:
             raise UserError("任务正在进行中，请先取消")
+        status = task.get("status")
+        source = task.get("source") if isinstance(task, dict) else None
+        is_manual_group = (
+            task.get("kind") == "group" and not task.get("auto_follow")
+            and isinstance(source, dict) and source.get("kind") == "group"
+        )
         self._delete_files(task_id)
         self._flush()
+        # R4-P1-02：用户显式删除放弃中断/登录失效的手动部分保存任务后，解除其对同帖追更的延后阻塞
+        if is_manual_group and status in ("interrupted", "auth_expired") and source.get("skipped_sha1s"):
+            gid, pid = source.get("group_id"), source.get("post_id")
+            sync = getattr(self.groups, "sync", None) if self.groups is not None else None
+            if isinstance(gid, str) and isinstance(pid, str) and sync is not None and hasattr(sync, "schedule_pending_if_idle"):
+                sync.schedule_pending_if_idle(gid, pid)
 
     # ── 执行 ──
 
     async def _worker(self) -> None:
         while True:
             task_id = await self._queue.get()
+            self._enqueued.discard(task_id)
             task = self.tasks.get(task_id)
-            if task is None or task.get("status") != "queued":
+            if task is None or task.get("status") != "queued" or task.get("cancel_requested"):
                 continue
+            # R2-P1-06：领取任务后同步切为 running 再建协程任务，消除 queued→running 之间 cancel() 失效窗口
+            task["status"] = "running"
             self._current_id = task_id
             self._current = asyncio.create_task(self._run_task(task), name=f"rapid-receive:{task_id}")
             try:
@@ -646,10 +811,31 @@ class ReceiveService:
             finally:
                 if self._closing and not self._current.done():
                     self._current.cancel()
+                if task.get("status") == "running":
+                    task["status"] = "cancelled" if task.get("cancel_requested") else "interrupted"
+                    if not task.get("message"):
+                        task["message"] = "已取消" if task["status"] == "cancelled" else "插件已停用，任务已中断"
+                    task["current"] = []
+                    task["finished_at"] = int(time.time())
+                    task.pop("cancel_requested", None)
+                    self._touch(task, now=True)
+                    if task["status"] == "cancelled":
+                        self._notify_group_cancelled(task)
                 self._current = None
                 self._current_id = None
 
     async def _run_task(self, task: Dict[str, Any]) -> None:
+        # R2-P1-06：进入执行前再核对一次取消标记，避免已取消任务被误切回 running
+        if task.get("status") == "cancelled" or task.get("cancel_requested"):
+            task["status"] = "cancelled"
+            if not task.get("message"):
+                task["message"] = "已取消"
+            task["current"] = []
+            task["finished_at"] = int(time.time())
+            task.pop("cancel_requested", None)
+            self._touch(task, now=True)
+            self._notify_group_cancelled(task)
+            return
         # 进入 try 之前不能有任何可能抛错的步骤：finally 是把任务从 running 改成终态的唯一出口
         final_status, message = "done", ""
         try:
@@ -693,6 +879,8 @@ class ReceiveService:
             task.pop("cancel_requested", None)
             self._touch(task, now=True)
             if task.get("kind") == "group" and self.groups is not None:
+                if final_status == "cancelled" and isinstance(task.get("id"), str):
+                    self._cancel_notified.add(task["id"])
                 data = self._items.get(task["id"]) or {}
                 try:
                     self.groups.record_saved(task, data.get("items") or [])

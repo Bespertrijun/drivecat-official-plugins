@@ -28,6 +28,7 @@ from rapid_store import JsonStore, safe_name
 
 INDEX_FILE = "groups_index.json"
 SAVED_FILE = "group_saved.json"
+SAVED_META_FILE = "group_saved_meta.json"  # 单帖已存台账元数据（独立于可删除条目：clear_gen / intent_gen）
 CONFIG_FILE = "group_config.json"          # 建群口令（按 Relay）、个人通知渠道等群组相关的插件级配置
 GROUP_DIR = "groups"
 # 2.6：verifying = 恢复 / 覆盖导入的凭证尚未与 Relay 核验（群资料可解密后才转为 active）
@@ -165,6 +166,23 @@ class GroupStore:
 
     def save_saved(self, saved: Dict[str, Dict[str, Any]]) -> None:
         self.store.write(SAVED_FILE, saved)
+
+    def load_saved_meta(self) -> Dict[str, Dict[str, int]]:
+        data = self.store.read(SAVED_META_FILE, {}, expect=dict)
+        out: Dict[str, Dict[str, int]] = {}
+        for k, v in data.items():
+            if not isinstance(k, str) or not isinstance(v, dict):
+                continue
+            cg = v.get("clear_gen")
+            ig = v.get("intent_gen")
+            out[k] = {
+                "clear_gen": cg if rc.is_int(cg) and cg >= 0 else 0,
+                "intent_gen": ig if rc.is_int(ig) and ig >= 0 else 0,
+            }
+        return out
+
+    def save_saved_meta(self, meta: Dict[str, Dict[str, int]]) -> None:
+        self.store.write(SAVED_META_FILE, meta)
 
     # ── 群组插件级配置（不放进 settings.json：设置接口的字段集合保持不变） ──
 

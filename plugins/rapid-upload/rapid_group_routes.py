@@ -59,6 +59,7 @@ class LeaveBody(BaseModel):
 
 class LocalSettingsBody(BaseModel):
     remote_save_enabled: Optional[bool] = None
+    remote_save_auto_follow: Optional[bool] = None
     auto_seed: Optional[bool] = None
     default_drive_id: Optional[int] = None
     default_parent_id: Optional[str] = Field(default=None, max_length=200)
@@ -135,6 +136,8 @@ class SavePostBody(BaseModel):
     # P2-02：选择数组最多 MAX_SELECTED 项，单项长度受限
     selected_item_ids: Optional[List[str]] = Field(default=None, max_length=MAX_SELECTED)
     selected_empty_dirs: Optional[List[str]] = Field(default=None, max_length=MAX_SELECTED)
+    enable_auto_follow: Optional[bool] = None
+    expected_revision: Optional[int] = Field(default=None, ge=1)
 
     @field_validator("selected_item_ids", "selected_empty_dirs")
     @classmethod
@@ -477,10 +480,12 @@ def build_group_routes(router: APIRouter, plugin: Any, guard: Callable[[Callable
     @router.get("/groups/{gid}/posts/{pid}")
     async def get_post(gid: str, pid: str):
         async def run():
-            info, manifest = await known(gid).load_manifest(gid, pid)
+            groups = known(gid)
+            info, manifest = await groups.load_manifest(gid, pid)
             items = manifest["items"]
             return {
                 **info,
+                "saved": groups.ledger.state(gid, pid),
                 "items": [{"id": i["id"], "path": i["path"], "size": i["size"], "has_preid": bool(i.get("preid"))}
                           for i in items],
                 "empty_dirs": manifest["empty_dirs"],
@@ -504,6 +509,7 @@ def build_group_routes(router: APIRouter, plugin: Any, guard: Callable[[Callable
             return await plugin.receiver.create_group_task(
                 group_id=gid, post_id=pid, drive_id=drive_id, parent_id=parent_id, target_label=label,
                 selected_item_ids=body.selected_item_ids, selected_empty_dirs=body.selected_empty_dirs,
+                enable_auto_follow=body.enable_auto_follow, expected_revision=body.expected_revision,
             )
         return await guard(run)
 

@@ -27,7 +27,7 @@ import rapid_group_crypto as gc
 from rapid_common import UserError
 from rapid_group_relay import (MEMBERSHIP_ERRORS, WS_REJECT_TEXT, GroupRelayClient, RelayError,
                                describe_group_error, parse_ack_frame, ws_reject_reason)
-from rapid_group_ledger import SavedLedger
+from rapid_group_ledger import SavedLedger, sha1_set
 from rapid_group_manage import GroupManager
 from rapid_group_posts import PostManager
 from rapid_group_seed import SeedManager
@@ -824,13 +824,15 @@ class GroupService:
         if not pids:
             return
         try:
-            saved = self.gstore.load_saved()
+            saved = self.ledger.live_saved()
+            receiver = getattr(self, "receiver", None)
             for pid in pids:
                 entry = saved.get(f"{gid}:{pid}")
                 if not isinstance(entry, dict) or not entry.get("auto_follow"):
                     continue
                 rev = self.known_revision(gid, pid)
-                if rc.is_int(rev) and rev > 0:
+                cancelled_rev = self.sync._cancelled_follow_rev(entry, receiver)
+                if rc.is_int(rev) and rev > 0 and rev > cancelled_rev:
                     self.sync._mark_pending(gid, pid, rev)
         except Exception as exc:  # noqa: BLE001 - 登记失败不能影响断点保存
             self.log.warning(f"[RapidUpload] 群 {gid} 登记快照待追版本失败: {type(exc).__name__}")
@@ -1151,12 +1153,23 @@ class GroupService:
     def _record_saved(self, task: Dict[str, Any], items: List[Dict[str, Any]]) -> None:
         """成功 / 已存在的文件记进已存台账；该群开了 auto_seed 时
         更新本机保种映射并立即攒成一批 group_register（M1：绝不逐文件发帧）。"""
+        # P1-01：主动取消的任务绝不落账或开启追更；中断 / 登录失效等可恢复终态保留 source 待恢复完成后统一提交
+        if task.get("status") in ("cancelled", "interrupted", "auth_expired"):
+            return
         source = task.get("source") or {}
         if not self.matches_identity(source):
             return
         gid, pid, rev = source.get("group_id"), source.get("post_id"), source.get("revision")
         rec = self.groups.get(gid) if isinstance(gid, str) else None
         if rec is None or not gc.is_ident(pid) or not rc.is_int(rev) or rev < 1:
+            return
+        # P1-04：单帖 clear() 生命周期保护——清除前创建的旧任务不得复活台账 / 追更 / 保种
+        cur_clear_gen = self.ledger.clear_gen(gid, pid)
+        src_clear_gen = source.get("clear_gen")
+        if src_clear_gen is None:
+            if cur_clear_gen > 0:
+                return
+        elif not rc.is_int(src_clear_gen) or src_clear_gen != cur_clear_gen:
             return
         # 2.6 ⑪：异步校对复核原任务的完整身份快照（不只 epoch），等待期间退群重加同群也能识别
         identity_snap = {k: source.get(k) for k in ("group_id", "identity_epoch", "identity_id", "member_id",
@@ -1168,23 +1181,122 @@ class GroupService:
         total = source.get("total_items")
         key = f"{gid}:{pid}"
         saved = self.gstore.load_saved()
-        old = saved.get(key) if isinstance(saved.get(key), dict) else {}
+        raw_old = saved.get(key)
+        old = self.ledger._live_entry(key, raw_old) if hasattr(self.ledger, "_live_entry") else (
+            raw_old if isinstance(raw_old, dict) else None
+        )
+        old = old if isinstance(old, dict) else {}
+        was_manual_marked = bool(old.get("manual_marked"))
         old_rev = old.get("saved_revision") if rc.is_int(old.get("saved_revision")) else 0
-        sha1s = {s for s in old.get("saved_sha1s") or [] if isinstance(s, str)}
+        # P2-02：真实保存落地后以真实保存版本为准并清除手动标记，避免假完整或掩盖待补追的新版本
+        saved_rev = rev if was_manual_marked else max(old_rev, rev)
+        sha1s = sha1_set(old.get("saved_sha1s"), self.log, f"{key}.saved_sha1s")
         sha1s.update(i["sha1"] for i in done)
-        saved[key] = {
+
+        # P1-02 / P1-03：接收侧首次转存勾选自动追更（3A：完成且至少 1 个文件成功/已存在时原子生效）；
+        # 通过统一单调递增的 intent_gen（建任务前、显式 PUT、clear() 共享）防护并发覆写；
+        # 远程 /save 自动追更是默认策略：绝不覆盖用户显式关闭（auto_follow_disabled），也不推进显式代次
+        cur_follow_gen = old.get("auto_follow_gen") if rc.is_int(old.get("auto_follow_gen")) else 0
+        src_follow = source.get("enable_auto_follow")
+        src_follow_gen = source.get("auto_follow_gen")
+        follow_gen_ok = (
+            (src_follow_gen is None and cur_follow_gen == 0)
+            or (rc.is_int(src_follow_gen) and src_follow_gen >= cur_follow_gen)
+        )
+        apply_follow = isinstance(src_follow, bool) and follow_gen_ok
+        is_remote_default = source.get("remote_default_follow") is True
+        if apply_follow and is_remote_default and old.get("auto_follow_disabled"):
+            apply_follow = False
+
+        auto_follow = bool(old.get("auto_follow"))
+        auto_follow_disabled = bool(old.get("auto_follow_disabled"))
+        new_follow_gen = cur_follow_gen
+        if apply_follow:
+            auto_follow = bool(src_follow)
+            auto_follow_disabled = not auto_follow
+            if not is_remote_default and rc.is_int(src_follow_gen) and src_follow_gen > new_follow_gen:
+                new_follow_gen = src_follow_gen
+
+        # R2-P1-01 / P1-03 / P2-01 / P2-04：文件选择权限（skipped_gen）与追更开关权限（auto_follow_gen）解耦；
+        # 并发显式 PUT 开启追更时 auto_follow 仍为 True，只要 selection_gen 未过期就保留本次部分勾选跳过名单；
+        # 新全选保存清掉旧跳过名单，旧全选任务不得覆盖更新的部分跳过结果；已实际保存成功的 sha1 始终移出跳过名单
+        cur_skipped_gen = old.get("skipped_gen") if rc.is_int(old.get("skipped_gen")) else 0
+        src_sel_gen = source.get("selection_gen")
+        sel_gen_ok = (
+            (src_sel_gen is None and cur_skipped_gen == 0)
+            or (rc.is_int(src_sel_gen) and src_sel_gen >= cur_skipped_gen)
+        )
+        old_skipped = sha1_set(old.get("skipped_sha1s"), self.log, f"{key}.skipped_sha1s")
+        new_skipped_gen = cur_skipped_gen
+        if source.get("full_selection") is True and sel_gen_ok:
+            old_skipped = set()
+            if rc.is_int(src_sel_gen) and src_sel_gen > new_skipped_gen:
+                new_skipped_gen = src_sel_gen
+        elif auto_follow and src_follow is True and sel_gen_ok and "skipped_sha1s" in source:
+            old_skipped.update(sha1_set(source.get("skipped_sha1s"), self.log, f"{key}.src_skipped_sha1s"))
+            if rc.is_int(src_sel_gen) and src_sel_gen > new_skipped_gen:
+                new_skipped_gen = src_sel_gen
+        new_skipped = sorted(old_skipped - sha1s)
+
+        # R2-P1-05：目标目录受 target_gen 顺序保护，旧保存任务中断恢复后只合并 SHA1，不把追更目录改回旧选择
+        cur_target_gen = old.get("target_gen") if rc.is_int(old.get("target_gen")) else 0
+        src_target_gen = source.get("target_gen")
+        has_existing_target = rc.is_int(old.get("drive_id"))
+        update_target = (
+            (not has_existing_target)
+            or (src_target_gen is None and cur_target_gen == 0)
+            or (rc.is_int(src_target_gen) and src_target_gen >= cur_target_gen)
+        )
+        new_target_gen = cur_target_gen
+        if update_target and rc.is_int(src_target_gen) and src_target_gen > new_target_gen:
+            new_target_gen = src_target_gen
+        keep_total = (
+            total if (rc.is_int(total) and (was_manual_marked or rev >= old_rev or not rc.is_int(old.get("total_items"))))
+            else old.get("total_items", len(done))
+        )
+
+        entry_new: Dict[str, Any] = {
             **old,
-            "saved_revision": max(old_rev, rev),
+            "saved_revision": saved_rev,
             "saved_sha1s": sorted(sha1s),
-            "total_items": total if rc.is_int(total) else old.get("total_items", len(done)),
-            "drive_id": target.get("drive_id"),
-            "drive_name": target.get("drive_name", ""),
-            "parent_id": target.get("parent_id", "0"),
-            "target_label": target.get("label", ""),
+            "total_items": keep_total,
+            "drive_id": target.get("drive_id") if update_target else old.get("drive_id"),
+            "drive_name": target.get("drive_name", "") if update_target else old.get("drive_name", ""),
+            "parent_id": target.get("parent_id", "0") if update_target else old.get("parent_id", "0"),
+            "target_label": target.get("label", "") if update_target else old.get("target_label", ""),
             "last_saved_at": int(self.clock()),
-            "manual_marked": bool(old.get("manual_marked")),
-            "auto_follow": bool(old.get("auto_follow")),
+            "manual_marked": False,
+            "auto_follow": auto_follow,
         }
+        if cur_clear_gen > 0:
+            entry_new["clear_gen"] = cur_clear_gen
+        if new_follow_gen > 0:
+            entry_new["auto_follow_gen"] = new_follow_gen
+        if new_skipped_gen > 0:
+            entry_new["skipped_gen"] = new_skipped_gen
+        if new_target_gen > 0:
+            entry_new["target_gen"] = new_target_gen
+        if auto_follow_disabled:
+            entry_new["auto_follow_disabled"] = True
+        else:
+            entry_new.pop("auto_follow_disabled", None)
+        if not auto_follow:
+            entry_new.pop("pending_revision", None)
+        elif (apply_follow and src_follow is True) or (auto_follow and src_follow is True and sel_gen_ok):
+            # 首存/部分勾选开启追更执行期间若帖子已发新版本，原子记下 pending_revision，由随后的 _on_task_done / 重启恢复立刻补追
+            known_rev = self.known_revision(gid, pid)
+            if known_rev > saved_rev:
+                old_pend = old.get("pending_revision") if rc.is_int(old.get("pending_revision")) else 0
+                entry_new["pending_revision"] = max(old_pend, known_rev)
+        if rc.is_int(entry_new.get("pending_revision")) and entry_new["pending_revision"] <= saved_rev:
+            entry_new.pop("pending_revision", None)
+        if rc.is_int(entry_new.get("cancelled_follow_revision")) and entry_new["cancelled_follow_revision"] <= saved_rev:
+            entry_new.pop("cancelled_follow_revision", None)
+        if new_skipped:
+            entry_new["skipped_sha1s"] = new_skipped
+        else:
+            entry_new.pop("skipped_sha1s", None)
+        saved[key] = entry_new
         self.gstore.save_saved(saved)
         if rec.get("status") != "active" or not rec.get("auto_seed"):
             return
@@ -1337,7 +1449,7 @@ class GroupService:
         has_update = False
         try:
             prefix = f"{gid}:"
-            for key, entry in self.gstore.load_saved().items():
+            for key, entry in self.ledger.live_saved().items():
                 if not key.startswith(prefix) or not isinstance(entry, dict):
                     continue
                 pid = key[len(prefix):]
@@ -1406,6 +1518,7 @@ class GroupService:
             "post_count": len(cache["posts"]),
             "posts_ver": cache["posts_ver"],
             "remote_save_enabled": bool(rec.get("remote_save_enabled")),
+            "remote_save_auto_follow": bool(rec.get("remote_save_auto_follow")),
             "auto_seed": bool(rec.get("auto_seed")),
             "default_drive_id": drive_id,
             "default_drive_name": drive_name,

@@ -630,7 +630,7 @@ class LocalSettingsDefaultDirTests(GroupRouteTests):
             self.assertEqual(listed["default_parent_id"], long_pid)
             self.assertEqual(listed["default_target_label"], "/影视/电影")
 
-            # POST /posts/{pid}/save 空请求体：实际使用已保存的默认网盘与目录
+            # POST /posts/{pid}/save 空请求体：实际使用已保存的默认网盘与目录；透传 enable_auto_follow 与 expected_revision
             create_task = mock.AsyncMock(return_value={"id": "t-def", "total": 1})
             with mock.patch.object(self.plugin.receiver, "create_group_task", create_task):
                 saved_post = await c.post(self.post_url("/save"), headers=HEADERS, json={})
@@ -638,6 +638,82 @@ class LocalSettingsDefaultDirTests(GroupRouteTests):
             self.assertEqual(create_task.await_args.kwargs["drive_id"], 1)
             self.assertEqual(create_task.await_args.kwargs["parent_id"], long_pid)
             self.assertEqual(create_task.await_args.kwargs["target_label"], "/影视/电影")
+            self.assertIsNone(create_task.await_args.kwargs["enable_auto_follow"])
+            self.assertIsNone(create_task.await_args.kwargs["expected_revision"])
+
+            with mock.patch.object(self.plugin.receiver, "create_group_task", create_task):
+                saved_follow = await c.post(
+                    self.post_url("/save"), headers=HEADERS,
+                    json={"enable_auto_follow": True, "selected_item_ids": ["1"], "expected_revision": 2},
+                )
+            self.assertEqual(saved_follow.status_code, 200, saved_follow.text)
+            self.assertIs(create_task.await_args.kwargs["enable_auto_follow"], True)
+            self.assertEqual(create_task.await_args.kwargs["expected_revision"], 2)
+
+            # GET /posts/{pid} 带回最新本地台账 saved 视图（供详情弹窗同步追更复选框）
+            m_detail = {"items": [{"id": "1", "path": "a.mkv", "size": 100, "sha1": "a" * 40}], "empty_dirs": []}
+            with mock.patch.object(
+                self.svc, "load_manifest",
+                mock.AsyncMock(return_value=({"post_id": self.pid, "revision": 2, "card": {"title": "T"}}, m_detail)),
+            ):
+                detail_resp = await c.get(self.post_url(""), headers=HEADERS)
+            self.assertEqual(detail_resp.status_code, 200, detail_resp.text)
+            self.assertEqual(detail_resp.json()["saved"], {"saved": False, "status": "unsaved"})
+
+            # remote_save_auto_follow 持久化（含从磁盘重读群索引验证）与回显
+            self.assertIs(listed["remote_save_auto_follow"], False)
+            r_raf = await c.put(f"{BASE}/groups/{self.gid}/local-settings", headers=HEADERS,
+                                json={"remote_save_auto_follow": True})
+            self.assertEqual(r_raf.status_code, 200, r_raf.text)
+            self.assertIs(r_raf.json()["remote_save_auto_follow"], True)
+            self.svc.groups = self.svc.gstore.load_index()
+            g_raf = (await c.get(f"{BASE}/groups/{self.gid}", headers=HEADERS)).json()
+            self.assertIs(g_raf["remote_save_auto_follow"], True)
+
+            # R4-P1-02：真实 HTTP PUT /auto-follow 在手动部分保存正等待 load_manifest 时延后补追，绝不抢先入队
+            import asyncio
+            sha_a, sha_b, sha_c = "a" * 40, "b" * 40, "c" * 40
+            m_r2 = {
+                "items": [
+                    {"id": "1", "path": "e1.mkv", "size": 100, "sha1": sha_a},
+                    {"id": "2", "path": "e2.mkv", "size": 100, "sha1": sha_b},
+                    {"id": "3", "path": "e3.mkv", "size": 100, "sha1": sha_c},
+                ],
+                "empty_dirs": [],
+            }
+            self.svc.cache(self.gid)["posts"][self.pid] = {
+                "post_id": self.pid, "revision": 2, "card": {"title": "剧HTTP", "is_series": True, "file_count": 3},
+            }
+            self.svc.gstore.save_saved({f"{self.gid}:{self.pid}": {
+                "saved_revision": 1, "saved_sha1s": [sha_a], "total_items": 1,
+                "drive_id": 1, "parent_id": long_pid, "target_label": "/影视/电影", "auto_follow": False,
+            }})
+            entered_m, gate_m = asyncio.Event(), asyncio.Event()
+            load_calls = [0]
+
+            async def _slow_m(gid, pid):
+                load_calls[0] += 1
+                if load_calls[0] == 1:
+                    entered_m.set()
+                    await gate_m.wait()
+                return ({"post_id": pid, "revision": 2, "card": {"title": "剧HTTP", "is_series": True}}, m_r2)
+
+            with mock.patch.object(self.svc, "load_manifest", _slow_m):
+                save_req = asyncio.create_task(c.post(
+                    self.post_url("/save"), headers=HEADERS,
+                    json={"selected_item_ids": ["2"], "enable_auto_follow": True},
+                ))
+                await asyncio.wait_for(entered_m.wait(), 1)
+                put_af = await c.put(self.post_url("/auto-follow?enabled=true"), headers=HEADERS)
+                self.assertEqual(put_af.status_code, 200, put_af.text)
+                self.assertIs(put_af.json()["auto_follow"], True)
+                self.assertEqual(self.plugin.receiver.tasks, {})   # 手动部分保存仍在等清单，绝不抢先建含 C 的自动任务
+                gate_m.set()
+                save_resp = await asyncio.wait_for(save_req, 1)
+                self.assertEqual(save_resp.status_code, 200, save_resp.text)
+            self.assertEqual(len(self.plugin.receiver.tasks), 1)
+            self.plugin.receiver.tasks.clear()
+            self.svc.gstore.save_saved({})
 
             # 同网盘修改 parent_id 和 label
             same_drive = await c.put(f"{BASE}/groups/{self.gid}/local-settings", headers=HEADERS,
