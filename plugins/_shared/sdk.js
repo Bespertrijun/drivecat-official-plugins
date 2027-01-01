@@ -34,6 +34,94 @@
   // 向宿主要新令牌最多等这么久（旧版宿主不认识 plugin.token.request，不会回复）
   const TOKEN_REQUEST_TIMEOUT_MS = 10000
   let _tokenRequest = null  // { promise, resolve, reject, timer }
+  var HOST_CSS_VARS = [
+    '--dc-primary', '--dc-primary-hover', '--dc-primary-pressed', '--dc-primary-suppl',
+    '--dc-bg-base', '--dc-bg-card', '--dc-bg-elevated', '--dc-bg-hover', '--dc-bg-input', '--dc-bg-surface',
+    '--dc-text-primary', '--dc-text-secondary', '--dc-text-tertiary',
+    '--dc-border', '--dc-border-hover',
+    '--dc-error', '--dc-success', '--dc-warning', '--dc-info',
+  ]
+  var _parentThemeObserver = null
+
+  function _applyThemePayload(payload) {
+    if (!payload) return
+    var root = document.documentElement
+    var cssVars = payload.cssVars
+    if (cssVars) {
+      for (var key in cssVars) {
+        if (Object.prototype.hasOwnProperty.call(cssVars, key)) {
+          root.style.setProperty(key, cssVars[key])
+        }
+      }
+    }
+    if (payload.theme === 'dark' || payload.theme === 'light') {
+      root.setAttribute('data-theme', payload.theme)
+    }
+  }
+
+  // 同源宿主主题同步：补齐宿主未通过 host.init 注入的变量（如 --dc-bg-input / --dc-bg-base），
+  // 并在主仓实时切换日间/黑夜模式时立刻刷新 iframe 内样式，无需重新加载插件页面。
+  function _syncFromParent() {
+    try {
+      if (!window.parent || window.parent === window) return
+      var parentDoc = window.parent.document
+      if (!parentDoc || !parentDoc.documentElement) return
+      var parentRoot = parentDoc.documentElement
+      var root = document.documentElement
+
+      var parentTheme = parentRoot.getAttribute ? parentRoot.getAttribute('data-theme') : ''
+      if (parentTheme === 'dark' || parentTheme === 'light') {
+        root.setAttribute('data-theme', parentTheme)
+      }
+
+      if (typeof window.parent.getComputedStyle === 'function') {
+        var style = window.parent.getComputedStyle(parentRoot)
+        var hasSurface = false
+        var baseBg = ''
+        for (var i = 0; i < HOST_CSS_VARS.length; i++) {
+          var name = HOST_CSS_VARS[i]
+          var val = style.getPropertyValue(name)
+          if (val) val = val.trim()
+          if (val) {
+            root.style.setProperty(name, val)
+            if (name === '--dc-bg-surface') hasSurface = true
+            if (name === '--dc-bg-base') baseBg = val
+          }
+        }
+        // 主仓未定义 --dc-bg-surface 时回退到 --dc-bg-base，避免旧插件残留亮色默认值
+        if (!hasSurface && baseBg) {
+          root.style.setProperty('--dc-bg-surface', baseBg)
+        }
+      }
+    } catch (_) {}
+  }
+
+  function _watchParentTheme() {
+    if (_parentThemeObserver) return
+    try {
+      if (!window.parent || window.parent === window) return
+      var parentDoc = window.parent.document
+      if (!parentDoc || !parentDoc.documentElement) return
+      var Observer = window.MutationObserver || (typeof MutationObserver === 'function' ? MutationObserver : null)
+      if (!Observer) return
+      _parentThemeObserver = new Observer(function () { _syncFromParent() })
+      _parentThemeObserver.observe(parentDoc.documentElement, {
+        attributes: true,
+        attributeFilter: ['data-theme', 'class', 'style'],
+      })
+      if (typeof window.addEventListener === 'function') {
+        window.addEventListener('pagehide', function () {
+          if (_parentThemeObserver) {
+            _parentThemeObserver.disconnect()
+            _parentThemeObserver = null
+          }
+        })
+      }
+    } catch (_) {}
+  }
+
+  _syncFromParent()
+  _watchParentTheme()
 
   function _settleTokenRequest(token, error) {
     var req = _tokenRequest
@@ -59,25 +147,17 @@
       }
       return
     }
+    if (e.data.type === 'host.theme') {
+      _applyThemePayload(e.data.payload)
+      _syncFromParent()
+      return
+    }
     if (e.data.type === 'host.init') {
       _token = e.data.payload.token
       _context = e.data.payload.context || {}
-
-      // 注入宿主 CSS 变量
-      var root = document.documentElement
-      var cssVars = e.data.payload.cssVars
-      if (cssVars) {
-        for (var key in cssVars) {
-          if (cssVars.hasOwnProperty(key)) {
-            root.style.setProperty(key, cssVars[key])
-          }
-        }
-      }
-
-      // 记录亮/暗主题，插件可按需差异化样式（如浅色下输入框用白底）
-      if (e.data.payload.theme) {
-        root.setAttribute('data-theme', e.data.payload.theme)
-      }
+      _applyThemePayload(e.data.payload)
+      _syncFromParent()
+      _watchParentTheme()
 
       if (typeof _initCallback === 'function') {
         _initCallback(_context)

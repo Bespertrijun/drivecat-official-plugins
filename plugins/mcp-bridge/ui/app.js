@@ -35,6 +35,7 @@
 
   var state = null
   var newSecret = ''
+  var keyDrafts = {}
 
   function $(id) { return document.getElementById(id) }
 
@@ -142,19 +143,53 @@
     return tiers
   }
 
-  function keyControls() { return Array.prototype.slice.call($('key-list').querySelectorAll('input, button')) }
+  function cloneTiers(tiers) {
+    var copy = {}
+    TIER_ORDER.forEach(function (t) { copy[t] = !!(tiers && tiers[t]) })
+    return copy
+  }
 
-  function updateKey(key, patch, input) {
-    request('PUT', '/admin/keys/' + encodeURIComponent(key.id), patch).then(function (res) {
-      // 按 id 更新当前的列表：「保存开关」会换掉整个 state，手里的 key 可能已经不在里面
+  function findKey(id) {
+    if (!state || !state.keys) return null
+    for (var i = 0; i < state.keys.length; i++) {
+      if (state.keys[i].id === id) return state.keys[i]
+    }
+    return null
+  }
+
+  function draftDiffers(key, draft) {
+    if (!key || !draft) return false
+    if (!!draft.events !== !!key.events) return true
+    return TIER_ORDER.some(function (t) { return !!draft.tiers[t] !== !!(key.tiers && key.tiers[t]) })
+  }
+
+  function getDraft(key) {
+    if (keyDrafts[key.id]) return keyDrafts[key.id]
+    return { tiers: cloneTiers(key.tiers), events: !!key.events }
+  }
+
+  function ensureDraft(key) {
+    if (!keyDrafts[key.id]) {
+      keyDrafts[key.id] = { tiers: cloneTiers(key.tiers), events: !!key.events }
+    }
+    return keyDrafts[key.id]
+  }
+
+  function pruneDrafts() {
+    Object.keys(keyDrafts).forEach(function (id) {
+      var key = findKey(id)
+      if (!key || !draftDiffers(key, keyDrafts[id])) delete keyDrafts[id]
+    })
+  }
+
+  function updateKeyEnabled(key, enabled) {
+    request('PUT', '/admin/keys/' + encodeURIComponent(key.id), { enabled: enabled }).then(function (res) {
       state.keys = state.keys.map(function (k) { return k.id === res.key.id ? res.key : k })
-      DriveCat.toast('已保存「' + res.key.name + '」', 'success')
-      // 列表整个重画，焦点放回原来的控件，否则用键盘操作时下一次按键会落到别的按钮上
-      var focused = keyControls().indexOf(document.activeElement)
+      DriveCat.toast((res.key.enabled ? '已启用' : '已停用') + '「' + res.key.name + '」', 'success')
       renderKeys()
-      if (focused >= 0) keyControls()[focused].focus({ preventScroll: true })
+      var btn = $('key-list').querySelector('.key-item[data-key-id="' + res.key.id + '"] button[data-action="toggle"]')
+      if (btn) btn.focus({ preventScroll: true })
     }).catch(function (err) {
-      if (input) input.checked = !input.checked
       DriveCat.toast(err.message, 'error')
     })
   }
@@ -162,51 +197,145 @@
   function renderKeys() {
     var list = $('key-list')
     clear(list)
+    pruneDrafts()
     if (!state.keys.length) {
       list.appendChild(el('p', { className: 'empty', text: '还没有密钥。在下面新建一把，给 Agent 使用。' }))
       resize()
       return
     }
     state.keys.forEach(function (key) {
+      var current = getDraft(key)
+      var dirty = !!keyDrafts[key.id] && draftDiffers(key, keyDrafts[key.id])
+      var tierInputs = {}
+
+      var dirtyBadge = el('span', { className: 'badge warn', text: '未保存', hidden: !dirty })
+      var dirtyHint = el('span', { className: 'key-dirty-hint', text: dirty ? '权限已修改，点击保存后生效' : '' })
+      var resetBtn = el('button', {
+        className: 'btn btn-secondary btn-small', type: 'button', text: '还原',
+        hidden: !dirty, 'data-action': 'reset',
+      })
+      var saveBtn = el('button', {
+        className: 'btn btn-small ' + (dirty ? 'btn-primary' : 'btn-secondary'), type: 'button', text: '保存',
+        disabled: !dirty, 'data-action': 'save',
+      })
+
+      var item = null
+      function syncItem() {
+        var saved = findKey(key.id) || key
+        var d = keyDrafts[key.id]
+        var isDirty = !!d && draftDiffers(saved, d)
+        if (!isDirty) delete keyDrafts[key.id]
+        if (item) item.classList.toggle('dirty', isDirty)
+        dirtyBadge.hidden = !isDirty
+        dirtyHint.textContent = isDirty ? '权限已修改，点击保存后生效' : ''
+        resetBtn.hidden = !isDirty
+        saveBtn.disabled = !isDirty
+        saveBtn.className = 'btn btn-small ' + (isDirty ? 'btn-primary' : 'btn-secondary')
+      }
+
       var toggles = TIER_ORDER.map(function (t) {
-        return tierToggle(t, key.tiers[t], function (name, value, input) {
-          if (value && TIER_CONFIRM[name] && !window.confirm(TIER_CONFIRM[name])) {
-            input.checked = false
-            return
-          }
-          updateKey(key, { tiers: linkedTiers(name, value) }, input)
+        var label = tierToggle(t, current.tiers[t], function (name, value) {
+          var saved = findKey(key.id) || key
+          var d = ensureDraft(saved)
+          var linked = linkedTiers(name, value)
+          Object.keys(linked).forEach(function (k) {
+            d.tiers[k] = linked[k]
+            if (tierInputs[k]) tierInputs[k].checked = linked[k]
+          })
+          syncItem()
+        })
+        tierInputs[t] = label.querySelector('input')
+        return label
+      })
+
+      var ev = el('input', { type: 'checkbox', 'data-field': 'events' })
+      ev.checked = !!current.events
+      ev.addEventListener('change', function () {
+        var saved = findKey(key.id) || key
+        ensureDraft(saved).events = ev.checked
+        syncItem()
+      })
+      toggles.push(el('label', { className: 'switch-label' }, [ev, el('span', { text: '事件流' })]))
+
+      resetBtn.addEventListener('click', function () {
+        var saved = findKey(key.id) || key
+        delete keyDrafts[key.id]
+        TIER_ORDER.forEach(function (t) { if (tierInputs[t]) tierInputs[t].checked = !!(saved.tiers && saved.tiers[t]) })
+        ev.checked = !!saved.events
+        syncItem()
+      })
+
+      saveBtn.addEventListener('click', function () {
+        var saved = findKey(key.id) || key
+        var d = keyDrafts[key.id]
+        if (!d || !draftDiffers(saved, d)) return
+        var risky = ['delete', 'plugin_control']
+        for (var i = 0; i < risky.length; i++) {
+          var t = risky[i]
+          if (d.tiers[t] && !(saved.tiers && saved.tiers[t]) && !window.confirm(TIER_CONFIRM[t])) return
+        }
+        saveBtn.disabled = true
+        resetBtn.disabled = true
+        saveBtn.textContent = '保存中…'
+        TIER_ORDER.forEach(function (t) { if (tierInputs[t]) tierInputs[t].disabled = true })
+        ev.disabled = true
+        request('PUT', '/admin/keys/' + encodeURIComponent(saved.id), {
+          tiers: cloneTiers(d.tiers),
+          events: !!d.events,
+        }).then(function (res) {
+          state.keys = state.keys.map(function (k) { return k.id === res.key.id ? res.key : k })
+          delete keyDrafts[res.key.id]
+          DriveCat.toast('已保存「' + res.key.name + '」', 'success')
+          renderKeys()
+        }).catch(function (err) {
+          saveBtn.textContent = '保存'
+          resetBtn.disabled = false
+          TIER_ORDER.forEach(function (t) { if (tierInputs[t]) tierInputs[t].disabled = false })
+          ev.disabled = false
+          syncItem()
+          DriveCat.toast(err.message, 'error')
         })
       })
-      var ev = el('input', { type: 'checkbox' })
-      ev.checked = !!key.events
-      ev.addEventListener('change', function () { updateKey(key, { events: ev.checked }, ev) })
-      toggles.push(el('label', { className: 'switch-label' }, [ev, el('span', { text: '事件流' })]))
 
       var toggleBtn = el('button', {
         className: 'btn btn-secondary btn-small', type: 'button', text: key.enabled ? '停用' : '启用',
-        onclick: function () { updateKey(key, { enabled: !key.enabled }) },
+        'data-action': 'toggle',
+        onclick: function () { updateKeyEnabled(findKey(key.id) || key, !(findKey(key.id) || key).enabled) },
       })
       var delBtn = el('button', {
         className: 'btn btn-danger btn-small', type: 'button', text: '删除',
+        'data-action': 'delete',
         onclick: function () {
-          if (!window.confirm('删除密钥「' + key.name + '」？使用它的 Agent 将立即无法访问。')) return
-          request('DELETE', '/admin/keys/' + encodeURIComponent(key.id)).then(function () {
-            state.keys = state.keys.filter(function (k) { return k.id !== key.id })
+          var saved = findKey(key.id) || key
+          if (!window.confirm('删除密钥「' + saved.name + '」？使用它的 Agent 将立即无法访问。')) return
+          request('DELETE', '/admin/keys/' + encodeURIComponent(saved.id)).then(function () {
+            delete keyDrafts[saved.id]
+            state.keys = state.keys.filter(function (k) { return k.id !== saved.id })
             renderKeys()
           }).catch(function (err) { DriveCat.toast(err.message, 'error') })
         },
       })
-      list.appendChild(el('div', { className: 'key-item' + (key.enabled ? '' : ' disabled') }, [
+
+      item = el('div', {
+        className: 'key-item' + (key.enabled ? '' : ' disabled') + (dirty ? ' dirty' : ''),
+        'data-key-id': key.id,
+      }, [
         el('div', { className: 'key-top' }, [
-          el('div', null, [
+          el('div', { className: 'key-info' }, [
             el('span', { className: 'key-name', text: key.name }),
             key.enabled ? null : el('span', { className: 'badge', text: '已停用' }),
+            dirtyBadge,
             el('div', { className: 'key-meta', text: key.prefix + '…　创建于 ' + fmtTime(key.created_at) + '　最近使用 ' + fmtTime(key.last_used_at) }),
           ]),
           el('div', { className: 'key-actions' }, [toggleBtn, delBtn]),
         ]),
         el('div', { className: 'key-toggles' }, toggles),
-      ]))
+        el('div', { className: 'key-foot' }, [
+          dirtyHint,
+          el('div', { className: 'key-foot-actions' }, [resetBtn, saveBtn]),
+        ]),
+      ])
+      list.appendChild(item)
     })
     resize()
   }

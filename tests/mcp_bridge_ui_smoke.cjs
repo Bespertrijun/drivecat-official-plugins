@@ -184,25 +184,68 @@ async function until(expression) {
   await evaluate(`document.getElementById('btn-hide-secret').click()`)
   await until(`document.getElementById('secret-box').hidden && document.getElementById('ex-curl').textContent.includes('<你的密钥>')`)
   assert.equal(await evaluate(`document.getElementById('secret-value').value`), '')
-  // 改已有密钥的权限 / 停用
-  await evaluate(`{ const i = document.querySelector('#key-list .key-item input[data-tier=organize]'); i.focus(); i.click(); window.__old = i }`)
-  await until(`window.__toasts.some(t => t.type === 'success') && !window.__old.isConnected`)
-  // 列表重画后焦点还在刚才的开关上（否则按 Tab、空格会误点「停用」）
-  assert.equal(await evaluate(`document.activeElement.matches('#key-list .key-item:first-child input[data-tier=organize]')`), true)
-  assert.deepEqual(calls.find(c => c.path.endsWith('/keys/k1') && c.method === 'PUT').body, { tiers: { organize: true } })
-  // 已有密钥：同样的联动和确认；拒绝时不发请求
+  // 改已有密钥的权限：先本地草稿，不立即发请求，点「保存」后统一提交
   const puts = () => calls.filter(c => c.path.endsWith('/keys/k1') && c.method === 'PUT').map(c => c.body)
-  const k1Tiers = `Array.from(document.querySelectorAll('#key-list .key-item')[0].querySelectorAll('input[data-tier^=plugin]')).map(i => i.checked).join()`
-  await evaluate(`window.__answer = false; document.querySelector('#key-list .key-item input[data-tier=plugin_control]').click()`)
+  const k1Selector = '#key-list .key-item[data-key-id="k1"]'
+  const k1Save = `${k1Selector} button[data-action="save"]`
+  const k1Reset = `${k1Selector} button[data-action="reset"]`
+  const k1Tiers = `Array.from(document.querySelectorAll('${k1Selector} input[data-tier^=plugin]')).map(i => i.checked).join()`
+
+  assert.equal(await evaluate(`document.querySelector('${k1Save}').disabled`), true)
+  assert.equal(await evaluate(`document.querySelector('${k1Reset}').hidden`), true)
+
+  // 勾选「整理文件」不会立刻 PUT，而是高亮未保存并启用保存按钮
+  await evaluate(`{ const i = document.querySelector('${k1Selector} input[data-tier=organize]'); i.focus(); i.click() }`)
+  assert.equal(puts().length, 0)
+  assert.equal(await evaluate(`document.activeElement.matches('${k1Selector} input[data-tier=organize]')`), true)
+  assert.equal(await evaluate(`document.querySelector('${k1Selector}').classList.contains('dirty')`), true)
+  assert.equal(await evaluate(`document.querySelector('${k1Save}').disabled`), false)
+  assert.equal(await evaluate(`document.querySelector('${k1Reset}').hidden`), false)
+
+  // 「控制插件」本地联动「查看插件」；取消「查看插件」同步取消「控制插件」；点击「还原」恢复初始状态
+  await evaluate(`document.querySelector('${k1Selector} input[data-tier=plugin_control]').click()`)
+  assert.equal(await evaluate(k1Tiers), 'true,true')
+  assert.equal(puts().length, 0)
+  await evaluate(`document.querySelector('${k1Reset}').click()`)
   assert.equal(await evaluate(k1Tiers), 'false,false')
-  assert.equal(puts().length, 1)
-  await evaluate(`window.__answer = true; document.querySelector('#key-list .key-item input[data-tier=plugin_control]').click()`)
-  await until(`${k1Tiers} === 'true,true'`)
-  await evaluate(`document.querySelector('#key-list .key-item input[data-tier=plugin_read]').click()`)
-  await until(`${k1Tiers} === 'false,false'`)
-  assert.deepEqual(puts().slice(1), [{ tiers: { plugin_control: true, plugin_read: true } }, { tiers: { plugin_read: false, plugin_control: false } }])
-  await evaluate(`Array.from(document.querySelectorAll('#key-list .key-item')[0].querySelectorAll('button')).find(b => b.textContent === '停用').click()`)
-  await until(`document.querySelector('#key-list .key-item').classList.contains('disabled')`)
+  assert.equal(await evaluate(`document.querySelector('${k1Selector} input[data-tier=organize]').checked`), false)
+  assert.equal(await evaluate(`document.querySelector('${k1Save}').disabled`), true)
+
+  // 多项一起修改（整理 + 控制插件 + 关闭事件流），点「保存」触发高风险确认；拒绝时不发请求
+  await evaluate(`document.querySelector('${k1Selector} input[data-tier=organize]').click(); document.querySelector('${k1Selector} input[data-tier=plugin_control]').click(); document.querySelector('${k1Selector} input[data-field=events]').click()`)
+  assert.equal(await evaluate(k1Tiers), 'true,true')
+  await evaluate(`window.__answer = false; document.querySelector('${k1Save}').click()`)
+  assert.equal(puts().length, 0)
+  assert.equal(await evaluate(`document.querySelector('${k1Selector}').classList.contains('dirty')`), true)
+
+  // 确认后一次 PUT 保存全部变更
+  await evaluate(`window.__answer = true; document.querySelector('${k1Save}').click()`)
+  await until(`window.__toasts.some(t => t.type === 'success') && !document.querySelector('${k1Selector}').classList.contains('dirty')`)
+  assert.deepEqual(puts(), [{
+    tiers: { read: true, organize: true, control: false, delete: false, plugin_read: true, plugin_control: true },
+    events: false,
+  }])
+  assert.equal(await evaluate(`document.querySelector('${k1Selector}').classList.contains('dirty')`), false)
+
+  // 取消「查看插件」联动取消「控制插件」并保存
+  await evaluate(`document.querySelector('${k1Selector} input[data-tier=plugin_read]').click()`)
+  assert.equal(await evaluate(k1Tiers), 'false,false')
+  await evaluate(`document.querySelector('${k1Save}').click()`)
+  await until(`!document.querySelector('${k1Selector}').classList.contains('dirty')`)
+  assert.deepEqual(puts()[1], {
+    tiers: { read: true, organize: true, control: false, delete: false, plugin_read: false, plugin_control: false },
+    events: false,
+  })
+
+  // 未保存草稿在点击「停用」后依然保留
+  await evaluate(`document.querySelector('${k1Selector} input[data-tier=control]').click()`)
+  assert.equal(await evaluate(`document.querySelector('${k1Save}').disabled`), false)
+  await evaluate(`document.querySelector('${k1Selector} button[data-action="toggle"]').click()`)
+  await until(`document.querySelector('${k1Selector}').classList.contains('disabled')`)
+  assert.equal(await evaluate(`document.querySelector('${k1Selector} input[data-tier=control]').checked`), true)
+  assert.equal(await evaluate(`document.querySelector('${k1Save}').disabled`), false)
+  await evaluate(`document.querySelector('${k1Reset}').click()`)
+
   // 事件开关；当前宿主没有的事件不能勾
   assert.equal(await evaluate(`document.querySelector('#event-toggles input[data-event=plugin_event]').disabled`), true)
   assert.match(await evaluate(`document.querySelector('#event-toggles input[data-event=plugin_event]').closest('label').textContent`), /不支持/)
@@ -213,10 +256,57 @@ async function until(expression) {
   assert.equal(saved.on_error, false)
   assert.equal(saved.after_upload, true)
   assert.equal(await evaluate(`document.querySelectorAll('#key-list .key-item').length`), 3)  // 取回的是最新状态，密钥列表也跟着更新
-  // 保存开关之后再改权限，显示的仍是服务器上的状态
-  await evaluate(`document.querySelector('#key-list .key-item input[data-tier=plugin_control]').click()`)
-  await until(`${k1Tiers} === 'true,true'`)
+  // 保存开关之后再修改已有密钥并保存，显示的仍是服务器上的状态
+  await evaluate(`document.querySelector('${k1Selector} input[data-tier=plugin_control]').click()`)
+  await evaluate(`document.querySelector('${k1Save}').click()`)
+  await until(`!document.querySelector('${k1Selector}').classList.contains('dirty')`)
   assert.equal(state.keys[0].tiers.plugin_control, true)
+
+  // 日间 / 黑夜模式 CSS 变量切换校验（无残留白底）
+  const readThemeColors = () => evaluate(`(() => {
+    const pick = sel => {
+      const n = document.querySelector(sel)
+      const s = getComputedStyle(n)
+      return { bg: s.backgroundColor, color: s.color }
+    }
+    return {
+      theme: document.documentElement.getAttribute('data-theme'),
+      card: pick('.card'),
+      head: pick('.card-head'),
+      keyItem: pick('.key-item'),
+      input: pick('#new-key-name'),
+      readonlyInput: pick('#mcp-url'),
+      pre: pick('#ex-curl'),
+    }
+  })()`)
+  await evaluate(`window.postMessage({ protocol: 'drivecat.plugin.v1', type: 'host.theme', payload: {
+    theme: 'light',
+    cssVars: {
+      '--dc-bg-base': '#f5f5f9', '--dc-bg-card': '#ffffff', '--dc-bg-elevated': '#f0f0f5',
+      '--dc-bg-input': '#f8f8fb', '--dc-text-primary': '#1a1a2e', '--dc-border': 'rgba(0, 0, 0, 0.08)'
+    }
+  } }, '*')`)
+  await until(`document.documentElement.getAttribute('data-theme') === 'light' && getComputedStyle(document.querySelector('.card')).backgroundColor === 'rgb(255, 255, 255)'`)
+  const lightColors = await readThemeColors()
+  await evaluate(`window.postMessage({ protocol: 'drivecat.plugin.v1', type: 'host.theme', payload: {
+    theme: 'dark',
+    cssVars: {
+      '--dc-bg-base': '#0f0f1a', '--dc-bg-card': '#1a1a2e', '--dc-bg-elevated': '#232340',
+      '--dc-bg-input': '#16162b', '--dc-text-primary': '#f1f1f4', '--dc-border': 'rgba(255, 255, 255, 0.08)'
+    }
+  } }, '*')`)
+  await until(`document.documentElement.getAttribute('data-theme') === 'dark' && getComputedStyle(document.querySelector('.card')).backgroundColor === 'rgb(26, 26, 46)'`)
+  const darkColors = await readThemeColors()
+  assert.notEqual(lightColors.card.bg, darkColors.card.bg)
+  assert.notEqual(lightColors.head.bg, darkColors.head.bg)
+  assert.notEqual(lightColors.keyItem.bg, darkColors.keyItem.bg)
+  assert.notEqual(lightColors.input.bg, darkColors.input.bg)
+  assert.notEqual(lightColors.readonlyInput.bg, darkColors.readonlyInput.bg)
+  assert.notEqual(lightColors.pre.bg, darkColors.pre.bg)
+  assert.equal(darkColors.keyItem.bg, 'rgb(22, 22, 43)')
+  assert.equal(darkColors.input.bg, 'rgb(22, 22, 43)')
+  assert.equal(darkColors.card.color, 'rgb(241, 241, 244)')
+
   // 删除密钥
   await evaluate(`Array.from(document.querySelectorAll('#key-list .key-item')[1].querySelectorAll('button')).find(b => b.textContent === '删除').click()`)
   await until(`document.querySelectorAll('#key-list .key-item').length === 2`)

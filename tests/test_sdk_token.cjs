@@ -137,3 +137,88 @@ test('宿主主动推送的 host.token 在没有挂起请求时也生效', () =>
   s.host('host.token', { token: 'T2' })
   assert.equal(s.DriveCat.getToken(), 'T2')
 })
+
+test('host.theme 与同源父窗口 data-theme 切换实时同步 CSS 变量', () => {
+  const listeners = []
+  const childProps = {}
+  const childAttrs = {}
+  let parentTheme = 'dark'
+  const parentStyles = {
+    dark: {
+      '--dc-bg-base': '#0f0f1a',
+      '--dc-bg-card': '#1a1a2e',
+      '--dc-bg-elevated': '#232340',
+      '--dc-bg-input': '#16162b',
+      '--dc-text-primary': '#f1f1f4',
+    },
+    light: {
+      '--dc-bg-base': '#f5f5f9',
+      '--dc-bg-card': '#ffffff',
+      '--dc-bg-elevated': '#f0f0f5',
+      '--dc-bg-input': '#f8f8fb',
+      '--dc-text-primary': '#1a1a2e',
+    },
+  }
+  let observerCb = null
+  class FakeMutationObserver {
+    constructor(cb) { observerCb = cb }
+    observe() {}
+    disconnect() { observerCb = null }
+  }
+  const parentRoot = { getAttribute: (k) => (k === 'data-theme' ? parentTheme : null) }
+  const parent = {
+    postMessage() {},
+    document: { documentElement: parentRoot },
+    getComputedStyle: () => ({ getPropertyValue: (k) => parentStyles[parentTheme][k] || '' }),
+  }
+  const win = {
+    location: { origin: 'http://host' },
+    parent,
+    MutationObserver: FakeMutationObserver,
+    addEventListener: (type, fn) => { if (type === 'message') listeners.push(fn) },
+  }
+  vm.runInNewContext(SDK, {
+    window: win,
+    document: {
+      documentElement: {
+        style: { setProperty: (k, v) => { childProps[k] = v } },
+        setAttribute: (k, v) => { childAttrs[k] = v },
+      },
+    },
+    fetch: () => Promise.resolve(new Response('{}')),
+    Headers, Response, Promise,
+    setTimeout: () => ({}), clearTimeout: () => {},
+  })
+
+  // 加载时立即同步父窗口深色主题（含 --dc-bg-surface 回退到 --dc-bg-base）
+  assert.equal(childAttrs['data-theme'], 'dark')
+  assert.equal(childProps['--dc-bg-card'], '#1a1a2e')
+  assert.equal(childProps['--dc-bg-input'], '#16162b')
+  assert.equal(childProps['--dc-bg-surface'], '#0f0f1a')
+
+  // 即使旧版宿主 host.init 错传 theme: 'light'，仍以父窗口真实 data-theme 为准
+  listeners.forEach((fn) => fn({
+    source: parent,
+    data: { protocol: 'drivecat.plugin.v1', type: 'host.init', payload: { token: 'T0', theme: 'light', cssVars: { '--dc-bg-card': '#1a1a2e' }, context: {} } },
+  }))
+  assert.equal(childAttrs['data-theme'], 'dark')
+
+  // 父窗口切换为浅色时，MutationObserver 实时同步到 iframe
+  parentTheme = 'light'
+  observerCb()
+  assert.equal(childAttrs['data-theme'], 'light')
+  assert.equal(childProps['--dc-bg-card'], '#ffffff')
+  assert.equal(childProps['--dc-bg-input'], '#f8f8fb')
+  assert.equal(childProps['--dc-bg-surface'], '#f5f5f9')
+  assert.equal(childProps['--dc-text-primary'], '#1a1a2e')
+
+  // 也支持宿主主动推送 host.theme
+  parentTheme = 'dark'
+  listeners.forEach((fn) => fn({
+    source: parent,
+    data: { protocol: 'drivecat.plugin.v1', type: 'host.theme', payload: { theme: 'dark', cssVars: { '--dc-primary': '#6366f1' } } },
+  }))
+  assert.equal(childAttrs['data-theme'], 'dark')
+  assert.equal(childProps['--dc-primary'], '#6366f1')
+  assert.equal(childProps['--dc-bg-card'], '#1a1a2e')
+})
