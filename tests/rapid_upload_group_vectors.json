@@ -25995,6 +25995,16 @@
       "exp": 1700000000,
       "payload_json": "{\"g\":\"Gr0up1Abc2De\",\"p\":\"Zz9Post8Yy7X\",\"m\":\"Own3rMid1234\",\"exp\":1700000000}",
       "token": "eyJnIjoiR3IwdXAxQWJjMkRlIiwicCI6Ilp6OVBvc3Q4WXk3WCIsIm0iOiJPd24zck1pZDEyMzQiLCJleHAiOjE3MDAwMDAwMDB9.e383b1d302a48e35c521dbe2d49701448a54893b501de21f59f1605cf737e451"
+    },
+    {
+      "hmac_key_hex": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+      "group_id": "Gr0up1Abc2De",
+      "post_id": "P0st1Xyz2Abc",
+      "member_id": "Memb3rMid567",
+      "exp": 1733501800,
+      "payload_json": "{\"g\":\"Gr0up1Abc2De\",\"p\":\"P0st1Xyz2Abc\",\"m\":\"Memb3rMid567\",\"exp\":1733501800,\"max_exp\":1733586400}",
+      "token": "eyJnIjoiR3IwdXAxQWJjMkRlIiwicCI6IlAwc3QxWHl6MkFiYyIsIm0iOiJNZW1iM3JNaWQ1NjciLCJleHAiOjE3MzM1MDE4MDAsIm1heF9leHAiOjE3MzM1ODY0MDB9.b10f747482efb4950f642af2705dc92654830c29d0a420e4750c32e093f3ea4f",
+      "max_exp": 1733586400
     }
   ],
   "bind_codes": [
@@ -26560,6 +26570,44 @@
           "2024"
         ],
         "file_count": 5001,
+        "total_size": 4295098368,
+        "is_series": true,
+        "change_summary": "新增 E07",
+        "created_at": 1733500000,
+        "updated_at": 1733600000
+      },
+      "valid": true
+    },
+    {
+      "name": "file_count_100000",
+      "value": {
+        "v": 1,
+        "title": "葬送的芙莉莲 S01",
+        "description": "BDRip 1080p，内封简繁",
+        "tags": [
+          "动画",
+          "2024"
+        ],
+        "file_count": 100000,
+        "total_size": 4295098368,
+        "is_series": true,
+        "change_summary": "新增 E07",
+        "created_at": 1733500000,
+        "updated_at": 1733600000
+      },
+      "valid": true
+    },
+    {
+      "name": "file_count_100001",
+      "value": {
+        "v": 1,
+        "title": "葬送的芙莉莲 S01",
+        "description": "BDRip 1080p，内封简繁",
+        "tags": [
+          "动画",
+          "2024"
+        ],
+        "file_count": 100001,
         "total_size": 4295098368,
         "is_series": true,
         "change_summary": "新增 E07",

@@ -114,15 +114,21 @@ input:focus, select:focus, textarea:focus { outline: none; border-color: var(--d
 }
 .tree:empty { display: none; }
 [data-theme=dark] .tree { background: var(--dc-bg-surface); }
-.tree details > summary { list-style: none; cursor: pointer; }
-.tree details > summary::-webkit-details-marker { display: none; }
-.tree .node { display: flex; align-items: center; gap: 6px; padding: 2px 6px; border-radius: 6px; }
+.tree .vtree-inner { position: relative; width: 100%; }
+.tree .vtree-rows { position: absolute; left: 0; right: 0; top: 0; }
+.tree .node {
+  display: flex; align-items: center; gap: 6px; padding: 0 6px; border-radius: 6px;
+  height: 28px; box-sizing: border-box; overflow: hidden; white-space: nowrap;
+}
+.tree .node.dir-node { cursor: pointer; }
 .tree .node:hover { background: color-mix(in srgb, var(--dc-primary) 7%, transparent); }
-.tree .children { padding-left: 18px; }
 .tree .name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .tree .size { color: var(--dc-text-tertiary); font-size: 12px; white-space: nowrap; flex-shrink: 0; }
-.tree .caret { width: 12px; flex-shrink: 0; color: var(--dc-text-tertiary); font-size: 10px; transition: transform .15s; }
-.tree details[open] > summary .caret { transform: rotate(90deg); }
+.tree .caret {
+  width: 14px; flex-shrink: 0; color: var(--dc-text-tertiary); font-size: 10px;
+  text-align: center; user-select: none; transition: transform .12s;
+}
+.tree .node.open > .caret { transform: rotate(90deg); }
 
 /* ── Dir picker ── */
 .subpanel {

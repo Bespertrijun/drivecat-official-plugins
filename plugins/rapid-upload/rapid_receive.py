@@ -9,16 +9,27 @@
 """
 
 import asyncio
+import hashlib
+import json
 import re
 import secrets
+import threading
 import time
-from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Optional, Set, Tuple
 from urllib.parse import urlsplit
 
 import aiohttp
 
-from rapid_codec import entries_to_items, looks_like_codes, parse_codes
-from rapid_common import HostTooOld, UserError, file_pickcode, host_method, is_auth_error, require_115_drive
+from rapid_codec import MAX_PARSE_ERRORS, entries_to_items, looks_like_codes, parse_codes_detailed
+from rapid_common import (
+    HostTooOld,
+    UserError,
+    file_pickcode,
+    host_method,
+    is_auth_error,
+    is_rate_limit_error,
+    require_115_drive,
+)
 import rapid_group_crypto as gc
 from rapid_crypto import (
     LINK_ERRORS,
@@ -48,9 +59,14 @@ MAX_TASKS = 30
 MAX_AUTO_TASKS = 30            # 2.13：自动追更任务的独立历史上限（不挤占手动接收的 MAX_TASKS）
 CACHED_ITEM_SETS = 4
 SAVE_INTERVAL = 1.0
+JOURNAL_COMPACT_LINES = 5000   # 运行中增量日志累积满该条数自动合并回主 JSON
+MAX_TASK_WARNINGS = 20         # 单任务告警数组上限（防大量空目录报错撑爆 receive_tasks.json）
+PARSE_OFFLOAD_CHARS = 65536    # 超过此字符数的旧分享码放线程解析，避免阻塞事件循环
+VIEW_CACHE_MAX = 16            # public_task 过滤视图缓存上限（避免展开多条大任务反复读盘/全表扫）
 INDEX_FILE = "receive_tasks.json"
 TASK_DIR = "receive_tasks"
 ACTIVE_TASK_STATES = ("queued", "running")
+_COMMIT_GEN_HEAD_RE = re.compile(rb'^\s*\{\s*"commit_gen"\s*:\s*(\d+)\b')
 
 
 class _Restart(Exception):
@@ -117,8 +133,29 @@ class ReceiveService:
         self.groups: Any = None
         self.tasks: Dict[str, Dict[str, Any]] = {}
         self._items: Dict[str, Dict[str, Any]] = {}      # task_id → {"items": [...], "empty_dirs": [...]}
-        self._dirty: set = set()
+        self._dirty: Set[str] = set()
+        self._full_req_gen: Dict[str, int] = {}          # task_id → 要求全量压实的变更代次
+        self._base_written: Set[str] = set()             # 主 JSON 已成功落盘过的任务
+        self._dirty_gen: Dict[str, int] = {}             # 每任务内存变更代次（写盘期间如有新变更保留脏标记）
+        self._persisted_detail_gen: Dict[str, int] = {}  # 每任务最近一次成功落盘的 detail/journal 代次
+        self._persisted_task_snap: Dict[str, Dict[str, Any]] = {}  # 每任务最近一次与磁盘明细一致的索引快照
+        self._pending_journal: Dict[str, List[Dict[str, Any]]] = {}  # task_id → 待追加的紧凑状态增量
+        self._journal_lines: Dict[str, int] = {}         # task_id → 当前增量日志累计行数
+        self._skipped_written: Set[str] = set()          # skipped_sha1s 旁路文件已落盘的任务
+        self._skipped_meta: Dict[str, Tuple[int, str]] = {}  # task_id → (count, sha256_hex) 旁路完整性元数据
+        self._deleted: Set[str] = set()                  # P2-1：尚未完成文件删除与索引落盘确认的删除墓碑集合（落盘确认后即时释放）
+        self._pending_deletes: Set[str] = set()          # 待删除磁盘文件的任务 ID
+        self._finalizing: Set[str] = set()               # 正在终态落盘与群组落账的任务（阻塞 delete/retry/追更）
+        self._non_success: Dict[str, Dict[int, None]] = {}  # task_id → 非 success 项位置有序集合（O(1) 轮询）
+        self._view_cache: Dict[Tuple[str, int, Optional[str], Optional[int]], Dict[str, Any]] = {}
         self._index_dirty = False
+        self._index_gen = 0
+        self._disk_index_gen = 0                         # _io_thread_lock 保护：磁盘索引已写入的最高代次
+        self._flush_lock = asyncio.Lock()
+        self._io_thread_lock = threading.Lock()
+        self._inflight_flushes: Set[asyncio.Task] = set()
+        self._saver_stop = asyncio.Event()
+        self._saver_wake = asyncio.Event()
         self._queue: "asyncio.Queue[str]" = asyncio.Queue()
         self._enqueued: set = set()                     # R3-P1-01：已在队列中的 task_id 去重，防 cancel→retry 重复入队
         self._cancel_notified: set = set()              # R4-P1-01：取消终态只向 groups 通知一次（防重复）
@@ -132,15 +169,106 @@ class ReceiveService:
 
     # ── 生命周期 ──
 
+    @staticmethod
+    def _detail_rel(task_id: str) -> str:
+        return f"{TASK_DIR}/{safe_name(task_id)}.json"
+
+    @staticmethod
+    def _journal_rel(task_id: str) -> str:
+        return f"{TASK_DIR}/{safe_name(task_id)}.journal.jsonl"
+
+    @staticmethod
+    def _skipped_rel(task_id: str) -> str:
+        return f"{TASK_DIR}/{safe_name(task_id)}.skipped.json"
+
+    def _detail_commit_gen(self, task_id: str) -> Optional[int]:
+        """O(1) 读主明细文件前 128 字节提取 commit_gen，正常启动不解析 15 MiB 完整 JSON。"""
+        read_head = getattr(self.store, "read_head", None)
+        head = read_head(self._detail_rel(task_id), 128) if callable(read_head) else self.store.read_bytes(self._detail_rel(task_id))
+        if not head:
+            return None
+        match = _COMMIT_GEN_HEAD_RE.match(head[:128])
+        return int(match.group(1)) if match else None
+
+    @staticmethod
+    def _skipped_digest(items: List[str]) -> str:
+        encoded = json.dumps({"skipped_sha1s": items}, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
+        return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+
+    def _hydrate_skipped(self, task: Dict[str, Any]) -> bool:
+        """P0-R4A：从旁路文件恢复 skipped_sha1s 并做非空/SHA1 格式/数量/摘要校验；异常时打 skipped_sha1s_lost。"""
+        source = task.get("source")
+        if not isinstance(source, dict) or not source.get("skipped_sha1s_external"):
+            return True
+        existing = source.get("skipped_sha1s")
+        if isinstance(existing, list) and existing and all(isinstance(s, str) and is_sha1_lower(s) for s in existing):
+            source.pop("skipped_sha1s_lost", None)
+            return True
+        tid = task.get("id")
+        if not isinstance(tid, str):
+            return False
+        raw = self.store.read(self._skipped_rel(tid), None, expect=dict)
+        vals = raw.get("skipped_sha1s") if isinstance(raw, dict) else None
+        valid = (
+            isinstance(vals, list)
+            and len(vals) > 0
+            and all(isinstance(s, str) and is_sha1_lower(s) for s in vals)
+        )
+        if valid and is_int(source.get("skipped_sha1s_count")) and len(vals) != source["skipped_sha1s_count"]:
+            valid = False
+        exp_digest = source.get("skipped_sha1s_digest")
+        if valid and isinstance(exp_digest, str) and exp_digest and self._skipped_digest(vals) != exp_digest:
+            valid = False
+        if valid:
+            source["skipped_sha1s"] = list(vals)
+            source.pop("skipped_sha1s_lost", None)
+            self._skipped_written.add(tid)
+            self._skipped_meta[tid] = (len(vals), self._skipped_digest(vals))
+            return True
+        source.pop("skipped_sha1s", None)
+        source["skipped_sha1s_lost"] = True
+        self.log.warning(f"[RapidUpload] 接收任务 {tid} 的跳过文件名单文件丢失、为空或校验失败，已暂停关联自动追更")
+        return False
+
     async def start(self) -> None:
+        self._closing = False
+        self._saver_stop.clear()
+        self._saver_wake.clear()
         data = self.store.read(INDEX_FILE, {}, expect=dict)     # 损坏时已另存为 .corrupt-*
         tasks = data.get("tasks", [])
         if not isinstance(tasks, list):
             tasks = []
         changed = False
+        need_compact_wake = False
         for task in tasks:
             if not isinstance(task, dict) or not isinstance(task.get("id"), str):
                 continue
+            tid = task["id"]
+            src = task.get("source")
+            # P0-2 / P0-R4A：旧版内嵌 skipped_sha1s 启动迁移——先写旁路并记录数量与摘要，成功后再从索引剥离
+            if isinstance(src, dict) and isinstance(src.get("skipped_sha1s"), list) and src["skipped_sha1s"]:
+                clean_sk = [s for s in src["skipped_sha1s"] if isinstance(s, str) and is_sha1_lower(s)]
+                if clean_sk:
+                    try:
+                        self.store.write(self._skipped_rel(tid), {"skipped_sha1s": clean_sk})
+                        src["skipped_sha1s"] = clean_sk
+                        src["skipped_sha1s_count"] = len(clean_sk)
+                        src["skipped_sha1s_digest"] = self._skipped_digest(clean_sk)
+                        self._skipped_written.add(tid)
+                        self._skipped_meta[tid] = (len(clean_sk), src["skipped_sha1s_digest"])
+                        changed = True
+                    except Exception as exc:  # noqa: BLE001 - 写旁路失败时保留索引内嵌名单，绝不丢失
+                        self.log.warning(f"[RapidUpload] 迁移任务 {tid} 的跳过文件名单失败，暂保留内嵌: {exc}")
+            elif isinstance(src, dict) and src.get("skipped_sha1s_external"):
+                if is_int(src.get("skipped_sha1s_count")) and isinstance(src.get("skipped_sha1s_digest"), str):
+                    self._skipped_meta[tid] = (src["skipped_sha1s_count"], src["skipped_sha1s_digest"])
+                if task.get("status") not in ("interrupted", "auth_expired") and task.get("status") not in ACTIVE_TASK_STATES and not task.get("group_commit_pending"):
+                    try:
+                        if self.store.read_bytes(self._skipped_rel(tid)) is not None:
+                            self._skipped_written.add(tid)
+                    except Exception as exc:  # noqa: BLE001
+                        self.log.warning(f"[RapidUpload] 启动检查任务 {tid} 跳过名单文件失败: {type(exc).__name__}: {exc}")
+
             if task.get("status") in ACTIVE_TASK_STATES:
                 task["status"] = "interrupted"
                 task["message"] = "DriveCat 或插件重启，任务已中断，点「继续」可接着处理"
@@ -148,102 +276,814 @@ class ReceiveService:
                 changed = True
             if task.pop("cancel_requested", None) is not None:
                 changed = True
-            self.tasks[task["id"]] = task
+            self.tasks[tid] = task
+            self._base_written.add(tid)
+            idx_gen_val = task.get("persist_gen") if is_int(task.get("persist_gen")) else 0
+            self._dirty_gen[tid] = idx_gen_val
+            self._persisted_detail_gen[tid] = idx_gen_val
+            if task.get("status") in ("interrupted", "auth_expired") or task.get("group_commit_pending"):
+                try:
+                    self._hydrate_skipped(task)
+                except Exception as exc:  # noqa: BLE001 - 单任务读盘 I/O 异常保留原状态并继续启动
+                    self.log.warning(f"[RapidUpload] 启动读取任务 {tid} 的跳过文件名单失败（保留待恢复）: {type(exc).__name__}: {exc}")
+
+            # P0-4 / R5-P1-1：检查增量日志、commit_gen 一致性或 counts 完整性；单任务 I/O 异常按任务隔离，不中断启动
+            try:
+                has_journal = self.store.read_bytes(self._journal_rel(tid)) is not None
+                detail_gen = self._detail_commit_gen(tid)
+                gen_mismatch = (
+                    (detail_gen is not None and task.get("persist_gen") != detail_gen)
+                    or (is_int(task.get("persist_gen")) and detail_gen is None)
+                )
+                if has_journal or gen_mismatch or not self._counts_valid(task):
+                    loaded = self._items_of(tid)
+                    if not loaded.get("lost"):
+                        task["counts"] = self._counts(loaded["items"])
+                        reconciled_gen = max(idx_gen_val, loaded.get("commit_gen", 0) if is_int(loaded.get("commit_gen")) else 0)
+                        if reconciled_gen > 0:
+                            task["persist_gen"] = reconciled_gen
+                            self._dirty_gen[tid] = reconciled_gen
+                            self._persisted_detail_gen[tid] = reconciled_gen
+                        if task.get("status") == "done" and task["counts"].get("pending", 0) > 0 and (has_journal or gen_mismatch):
+                            task["status"] = "interrupted"
+                            task["message"] = "上次任务未完整落盘，已恢复剩余进度，点「继续」可接着处理"
+                            task["current"] = []
+                        changed = True
+                        if has_journal:
+                            self._dirty.add(tid)
+                            self._dirty_gen[tid] = self._dirty_gen.get(tid, 0) + 1
+                            self._full_req_gen[tid] = self._dirty_gen[tid]
+                            need_compact_wake = True
+            except Exception as exc:  # noqa: BLE001 - 单任务明细/日志读盘失败保留原任务及 pending 状态，不覆盖原数据
+                self.log.warning(f"[RapidUpload] 启动校验任务 {tid} 明细或日志失败（保留原状态继续启动）: {type(exc).__name__}: {exc}")
+            self._persisted_task_snap[tid] = self._snapshot_task_for_index(task, skipped_written=self._skipped_written)
         if changed:
-            self._write_index()
+            self._index_dirty = True
+            self._index_gen += 1
+            try:
+                self._write_index()
+            except Exception as exc:  # noqa: BLE001
+                self.log.warning(f"[RapidUpload] 启动回写任务索引失败（稍后重试）: {exc}")
+        # P0-R3：若 groups 已注入，启动即尝试重放重启前遗留的 group_commit_pending
+        if self.groups is not None:
+            self.replay_pending_group_commits()
         self._worker_task = asyncio.create_task(self._worker(), name="rapid-receive-worker")
         self._saver_task = asyncio.create_task(self._saver(), name="rapid-receive-saver")
+        if need_compact_wake:
+            self._saver_wake.set()
 
     async def close(self) -> None:
         self._closing = True
         current = self._current
         if current is not None and not current.done():
-            current.cancel()
+            # P0-R3：若当前任务已进入终态收尾（_finalizing），等待其完成终态写盘与群组落账，
+            # 绝不半路 cancel 导致任务已写 done 却跳过 record_saved()
+            if self._current_id not in self._finalizing:
+                current.cancel()
             await asyncio.gather(current, return_exceptions=True)
-        for task in (self._worker_task, self._saver_task):
-            if task is not None:
-                task.cancel()
-                await asyncio.gather(task, return_exceptions=True)
+        if self._worker_task is not None:
+            self._worker_task.cancel()
+            await asyncio.gather(self._worker_task, return_exceptions=True)
+            self._worker_task = None
         for task in self.tasks.values():
             if task.get("status") in ACTIVE_TASK_STATES:
                 task["status"] = "interrupted"
                 task["message"] = "插件已停用，任务已中断，点「继续」可接着处理"
                 task["current"] = []
-                self._dirty.add(task["id"])
-        self._flush()
+                tid = task["id"]
+                self._dirty.add(tid)
+                self._dirty_gen[tid] = self._dirty_gen.get(tid, 0) + 1
+                self._full_req_gen[tid] = self._dirty_gen[tid]
+                self._index_dirty = True
+                self._index_gen += 1
+        # P0-R3 / P1-3：关闭前尽力重放所有尚未完成的群组台账提交（单任务读盘异常绝不阻断后续关闭与压实）
+        if self.groups is not None:
+            try:
+                self.replay_pending_group_commits()
+            except Exception as exc:  # noqa: BLE001
+                self.log.warning(f"[RapidUpload] 关闭前重放待落账群组任务失败: {exc}")
+        # 绝不直接 cancel 正在等待 to_thread 写盘的 _saver_task 或受保护写盘任务：温和退出并等其收尾
+        self._saver_stop.set()
+        self._saver_wake.set()
+        if self._saver_task is not None:
+            await asyncio.gather(self._saver_task, return_exceptions=True)
+            self._saver_task = None
+        if self._inflight_flushes:
+            await asyncio.gather(*list(self._inflight_flushes), return_exceptions=True)
+        try:
+            await self._flush_async(compact=True)
+        except Exception as exc:  # noqa: BLE001
+            self.log.warning(f"[RapidUpload] 关闭时保存接收任务失败: {exc}")
 
-    # ── 持久化 ──
+    # ── 持久化（单写入者 + 主 JSON + 增量 .jsonl） ──
+
+    @staticmethod
+    def _counts_valid(task: Dict[str, Any]) -> bool:
+        counts = task.get("counts")
+        if not isinstance(counts, dict) or not counts:
+            return False
+        total = task.get("total")
+        if not is_int(total):
+            return False
+        return all(is_int(v) and v >= 0 for v in counts.values()) and sum(counts.values()) == total
+
+    def _snapshot_task_for_index(
+        self,
+        task: Dict[str, Any],
+        *,
+        skipped_written: Optional[Set[str]] = None,
+        persist_gen: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        """构造无共享可变引用的任务摘要快照；仅在旁路已确认落盘后才从索引剥离 skipped_sha1s。"""
+        tid = task["id"]
+        written_set = self._skipped_written if skipped_written is None else skipped_written
+        snap = dict(task)
+        if persist_gen is not None and persist_gen > 0:
+            snap["persist_gen"] = persist_gen
+        elif tid in self._persisted_detail_gen and self._persisted_detail_gen[tid] > 0:
+            snap["persist_gen"] = self._persisted_detail_gen[tid]
+        if isinstance(task.get("target"), dict):
+            snap["target"] = dict(task["target"])
+        if isinstance(task.get("counts"), dict):
+            snap["counts"] = dict(task["counts"])
+        if isinstance(task.get("current"), list):
+            snap["current"] = list(task["current"])
+        if isinstance(task.get("warnings"), list):
+            snap["warnings"] = list(task["warnings"])
+        src = task.get("source")
+        if isinstance(src, dict):
+            src_copy = dict(src)
+            src_copy.pop("skipped_sha1s_lost", None)
+            if "skipped_sha1s" in src_copy:
+                if tid in written_set:
+                    sk_list = src_copy.pop("skipped_sha1s", None)
+                    src_copy["skipped_sha1s_external"] = True
+                    meta = self._skipped_meta.get(tid)
+                    if meta is not None:
+                        src_copy["skipped_sha1s_count"], src_copy["skipped_sha1s_digest"] = meta
+                    elif isinstance(sk_list, list) and sk_list:
+                        src_copy["skipped_sha1s_count"] = len(sk_list)
+                        src_copy["skipped_sha1s_digest"] = self._skipped_digest(sk_list)
+                else:
+                    src_copy["skipped_sha1s"] = list(src_copy["skipped_sha1s"])
+                    src_copy.pop("skipped_sha1s_external", None)
+            snap["source"] = src_copy
+        return snap
+
+    def _snapshot_index(self) -> Dict[str, Any]:
+        tasks = sorted(self.tasks.values(), key=lambda t: t.get("created_at", 0))
+        return {"tasks": [self._snapshot_task_for_index(t) for t in tasks if t["id"] not in self._deleted]}
 
     def _write_index(self) -> None:
-        tasks = sorted(self.tasks.values(), key=lambda t: t.get("created_at", 0))
-        self.store.write(INDEX_FILE, {"tasks": tasks})
-        self._index_dirty = False       # 写成功后才清标记，失败时下一轮保存重试
+        idx_gen = self._index_gen
+        snap = self._snapshot_index()
+        with self._io_thread_lock:
+            if idx_gen < self._disk_index_gen:
+                return
+            filtered = [t for t in snap["tasks"] if t["id"] not in self._deleted]
+            self.store.write(INDEX_FILE, {"tasks": filtered})
+            self._disk_index_gen = max(self._disk_index_gen, idx_gen)
+        for t in filtered:
+            self._persisted_task_snap[t["id"]] = t
+        if self._index_gen == idx_gen:
+            self._index_dirty = False       # 写成功后才清标记，失败时下一轮保存重试
+
+    def _invalidate_view_cache(self, task_id: str) -> None:
+        for k in [k for k in self._view_cache if k[0] == task_id]:
+            self._view_cache.pop(k, None)
+
+    def _evict_cache(self, *, protect: Optional[str] = None) -> None:
+        """LRU 淘汰：跳过 protect、未首次落盘、运行中、终态收尾中、脏或仍有未写增量日志的任务。"""
+        while len(self._items) > CACHED_ITEM_SETS:
+            victim = next(
+                (tid for tid in self._items
+                 if tid != protect
+                 and tid in self._base_written
+                 and tid != self._current_id
+                 and tid not in self._finalizing
+                 and tid not in self._dirty
+                 and tid not in self._pending_journal
+                 and tid not in self._full_req_gen),
+                None,
+            )
+            if victim is None:
+                break
+            self._items.pop(victim, None)
+            self._non_success.pop(victim, None)
+
+    def _replay_journal(self, task_id: str, data: Dict[str, Any]) -> bool:
+        """将增量日志按顺序回放到主 JSON 的 items；忽略断电产生的残缺尾行及已被主文件覆盖的旧代次记录（P1-R3）。"""
+        raw = self.store.read_bytes(self._journal_rel(task_id))
+        if not raw:
+            return False
+        items = data.get("items") or []
+        id_index: Optional[Dict[str, int]] = None
+        replayed = False
+        base_gen = data.get("commit_gen") if is_int(data.get("commit_gen")) else 0
+        max_gen = base_gen
+        for line in raw.splitlines():
+            if not line.strip():
+                continue
+            try:
+                rec = json.loads(line.decode("utf-8"))
+            except (UnicodeDecodeError, ValueError):
+                break  # 断电写半截的尾行直接丢弃
+            if not isinstance(rec, dict):
+                continue
+            # P1-R3：若主文件已有 commit_gen，跳过 gen <= base_gen（或无 gen）的旧 journal 记录，
+            # 防止原子替换主文件成功、删除旧 journal 前崩溃时，旧失败记录反向覆盖重试后的新状态
+            rec_gen = rec.get("gen")
+            if base_gen > 0 and (not is_int(rec_gen) or rec_gen <= base_gen):
+                continue
+            item_id = rec.get("id")
+            status = rec.get("status")
+            if not isinstance(item_id, str) or not isinstance(status, str):
+                continue
+            idx = rec.get("idx")
+            target: Optional[Dict[str, Any]] = None
+            if is_int(idx) and 0 <= idx < len(items) and items[idx].get("id") == item_id:
+                target = items[idx]
+            else:
+                if id_index is None:
+                    id_index = {it.get("id"): i for i, it in enumerate(items) if isinstance(it.get("id"), str)}
+                pos = id_index.get(item_id)
+                if pos is not None:
+                    target = items[pos]
+            if target is None:
+                continue
+            target["status"] = status
+            if isinstance(rec.get("message"), str):
+                target["message"] = rec["message"]
+            if isinstance(rec.get("file_id"), str) and rec["file_id"]:
+                target["file_id"] = rec["file_id"]
+            if isinstance(rec.get("pickcode"), str) and rec["pickcode"]:
+                target["pickcode"] = rec["pickcode"]
+            if isinstance(rec.get("parent_id"), str) and rec["parent_id"]:
+                target["parent_id"] = rec["parent_id"]
+            if is_int(rec_gen) and rec_gen > max_gen:
+                max_gen = rec_gen
+            replayed = True
+        if max_gen > 0:
+            data["commit_gen"] = max_gen
+        return replayed
 
     def _items_of(self, task_id: str) -> Dict[str, Any]:
         data = self._items.get(task_id)
         if data is None:
-            raw = self.store.read(f"{TASK_DIR}/{safe_name(task_id)}.json", None, expect=dict)
+            raw = self.store.read(self._detail_rel(task_id), None, expect=dict)
             data = raw if _valid_task_data(raw) else None
             if data is None:
                 # 明细文件丢失或损坏（损坏的已另存为 .corrupt-*）：不能当成"0 个文件"，
                 # 否则「继续」会直接报告完成
                 self.log.warning(f"[RapidUpload] 接收任务 {task_id} 的明细文件丢失或损坏")
                 data = {"items": [], "empty_dirs": [], "lost": True}
-            data.setdefault("empty_dirs", [])
+            else:
+                data.setdefault("empty_dirs", [])
+                self._base_written.add(task_id)
+                if self._replay_journal(task_id, data):
+                    task = self.tasks.get(task_id)
+                    if task is not None:
+                        task["counts"] = self._counts(data["items"])
             self._items[task_id] = data
-        # 简单 LRU：只缓存最近的几个任务明细
+            self._non_success.pop(task_id, None)
+        # 简单 LRU：只缓存最近的几个任务明细；绝不淘汰当前正要返回给调用方的 task_id（P1-R2）
         self._items[task_id] = self._items.pop(task_id)
-        while len(self._items) > CACHED_ITEM_SETS:
-            oldest = next(iter(self._items))
-            if oldest == self._current_id or oldest in self._dirty:
-                break
-            self._items.pop(oldest)
+        self._evict_cache(protect=task_id)
         return data
 
+    def _write_skipped_if_needed_sync(self, task_id: str, skipped_snap: Optional[List[str]]) -> bool:
+        if skipped_snap is None or task_id in self._deleted:
+            return False
+        self.store.write(self._skipped_rel(task_id), {"skipped_sha1s": skipped_snap})
+        return True
+
+    def _write_full_sync(self, task_id: str, data_snap: Dict[str, Any],
+                         skipped_snap: Optional[List[str]]) -> Tuple[bool, bool]:
+        with self._io_thread_lock:
+            if task_id in self._deleted:
+                return False, False
+            wrote_skipped = self._write_skipped_if_needed_sync(task_id, skipped_snap)
+            self.store.write(self._detail_rel(task_id), data_snap)
+            self.store.delete(self._journal_rel(task_id))
+            return True, wrote_skipped
+
+    def _delete_disk_sync(self, task_id: str) -> None:
+        with self._io_thread_lock:
+            self.store.delete(self._detail_rel(task_id))
+            self.store.delete(self._journal_rel(task_id))
+            self.store.delete(self._skipped_rel(task_id))
+
+    def _skipped_snap_for(self, task_id: str, task: Dict[str, Any]) -> Optional[List[str]]:
+        if task_id in self._skipped_written:
+            return None
+        src = task.get("source")
+        if isinstance(src, dict) and isinstance(src.get("skipped_sha1s"), list) and src["skipped_sha1s"]:
+            return list(src["skipped_sha1s"])
+        return None
+
+    @staticmethod
+    def _encode_journal(deltas: List[Dict[str, Any]]) -> bytes:
+        return "".join(
+            json.dumps(d, ensure_ascii=False, separators=(",", ":")) + "\n"
+            for d in deltas
+        ).encode("utf-8")
+
+    def _has_async_writer(self) -> bool:
+        return (self._saver_task is not None and not self._saver_task.done()) or bool(self._inflight_flushes)
+
     def _flush(self) -> None:
-        """写出所有脏任务。某个文件写失败时保留它的脏标记（下一轮 _saver 重试），继续写其他的，
-        最后抛出第一个错误。"""
+        """同步全量落盘（供未启动后台 saver 的同步单测使用；与异步路径共用 _io_thread_lock 与 _disk_index_gen）。"""
         error: Optional[BaseException] = None
+        for task_id in list(self._pending_deletes):
+            self._pending_deletes.discard(task_id)
+            try:
+                self._delete_disk_sync(task_id)
+            except Exception as exc:  # noqa: BLE001
+                self._pending_deletes.add(task_id)
+                error = error or exc
+        failed_tids: Set[str] = set()
         for task_id in list(self._dirty):
             self._dirty.discard(task_id)
+            self._full_req_gen.pop(task_id, None)
+            self._pending_journal.pop(task_id, None)
             task = self.tasks.get(task_id)
             data = self._items.get(task_id)
-            if task is None or data is None:
+            if task is None or data is None or data.get("lost") or task_id in self._deleted:
                 continue
-            task["counts"] = self._counts(data["items"])
+            if not self._counts_valid(task):
+                task["counts"] = self._counts(data["items"])
+            gen_now = self._dirty_gen.get(task_id, 0) or 1
+            self._dirty_gen[task_id] = gen_now
+            snap = {
+                "commit_gen": gen_now,
+                "items": [dict(i) for i in data["items"]],
+                "empty_dirs": list(data["empty_dirs"]),
+            }
+            skipped_snap = self._skipped_snap_for(task_id, task)
             try:
-                self.store.write(f"{TASK_DIR}/{safe_name(task_id)}.json", data)
+                wrote, wrote_skipped = self._write_full_sync(task_id, snap, skipped_snap)
             except Exception as exc:  # noqa: BLE001
                 self._dirty.add(task_id)
+                self._full_req_gen[task_id] = gen_now
+                failed_tids.add(task_id)
                 error = error or exc
                 continue
-            self._index_dirty = True
+            if wrote:
+                if wrote_skipped and skipped_snap is not None:
+                    self._skipped_written.add(task_id)
+                    self._skipped_meta[task_id] = (len(skipped_snap), self._skipped_digest(skipped_snap))
+                self._base_written.add(task_id)
+                self._persisted_detail_gen[task_id] = gen_now
+                task["persist_gen"] = gen_now
+                self._journal_lines[task_id] = 0
+                self._index_dirty = True
+                self._index_gen += 1
         if self._index_dirty:
+            idx_gen = self._index_gen
+            tasks_sorted = sorted(self.tasks.values(), key=lambda t: t.get("created_at", 0))
+            out_tasks: List[Dict[str, Any]] = []
+            for t in tasks_sorted:
+                tid = t["id"]
+                if tid in self._deleted:
+                    continue
+                if tid in failed_tids:
+                    fb = self._persisted_task_snap.get(tid)
+                    if fb is not None:
+                        out_tasks.append(fb)
+                else:
+                    out_tasks.append(self._snapshot_task_for_index(t))
             try:
-                self._write_index()
+                deleted_in_sync = set(self._deleted)
+                with self._io_thread_lock:
+                    if idx_gen >= self._disk_index_gen:
+                        filtered = [t for t in out_tasks if t["id"] not in self._deleted]
+                        self.store.write(INDEX_FILE, {"tasks": filtered})
+                        self._disk_index_gen = max(self._disk_index_gen, idx_gen)
+                        for t in filtered:
+                            if t["id"] not in failed_tids:
+                                self._persisted_task_snap[t["id"]] = t
+                        for del_id in deleted_in_sync:
+                            if del_id not in self._pending_deletes:
+                                self._deleted.discard(del_id)
+                if self._index_gen == idx_gen and not failed_tids and not self._pending_deletes:
+                    self._index_dirty = False
             except Exception as exc:  # noqa: BLE001
                 error = error or exc
         if error is not None:
             raise error
 
-    async def _saver(self) -> None:
-        while True:
-            await asyncio.sleep(SAVE_INTERVAL)
+    async def _flush_async(self, *, compact: bool = False) -> None:
+        """受取消保护的单写入者入口：即使调用方协程被取消，后台写盘任务仍持有锁直至完成并处理回执。"""
+        task = asyncio.create_task(self._flush_serialized(compact=compact), name="rapid-receive-flush")
+        self._inflight_flushes.add(task)
+
+        def _done(fut: asyncio.Task) -> None:
+            self._inflight_flushes.discard(fut)
+            if not fut.cancelled():
+                fut.exception()  # 防止调用方取消后出现未检索异常告警
+
+        task.add_done_callback(_done)
+        await asyncio.shield(task)
+
+    async def _flush_serialized(self, *, compact: bool = False) -> None:
+        """单写入者异步落盘：在事件循环拍不可变快照，将删/旁路/明细/索引合并为单次后台线程批量 fsync。
+        P0-R2：取消独立 _drain_extra 补写路径；若写盘期间又有新删除，在同一循环内复用完全相同的
+        失败回退与 _base_written 守卫，绝不提前发布未落盘终态或新建任务。"""
+        async with self._flush_lock:
+            error: Optional[BaseException] = None
+            max_passes = 4
+            for _pass in range(max_passes):
+                deletes = list(self._pending_deletes)
+                self._pending_deletes.clear()
+
+                # 1. 在事件循环采集脏任务计划（绝不把 lost 占位数据写回明细；仅索引变化跳过明细写盘）
+                plans: List[Tuple[str, int, int, bool, bool, Any, int, Optional[List[str]]]] = []
+                plan_gen_by_tid: Dict[str, int] = {}
+                planned_detail_tids: Set[str] = set()
+                for task_id in list(self._dirty):
+                    if task_id in self._deleted:
+                        self._dirty.discard(task_id)
+                        self._full_req_gen.pop(task_id, None)
+                        self._pending_journal.pop(task_id, None)
+                        continue
+                    task = self.tasks.get(task_id)
+                    data = self._items.get(task_id)
+                    if task is None:
+                        self._dirty.discard(task_id)
+                        self._full_req_gen.pop(task_id, None)
+                        self._pending_journal.pop(task_id, None)
+                        continue
+                    gen_before = self._dirty_gen.get(task_id, 0) or 1
+                    self._dirty_gen[task_id] = gen_before
+                    if data is None or data.get("lost"):
+                        # P0-1：绝不持久化丢失明细占位对象；保留已有索引变更照常提交
+                        self._pending_journal.pop(task_id, None)
+                        self._full_req_gen.pop(task_id, None)
+                        self._dirty.discard(task_id)
+                        continue
+                    full_req_before = self._full_req_gen.get(task_id, 0)
+                    deltas = self._pending_journal.pop(task_id, [])
+                    jlines = self._journal_lines.get(task_id, 0)
+                    need_full = (
+                        compact
+                        or full_req_before > 0
+                        or task_id not in self._base_written
+                        or (jlines + len(deltas) >= JOURNAL_COMPACT_LINES)
+                    )
+                    need_journal = (not need_full) and bool(deltas)
+                    skipped_snap = self._skipped_snap_for(task_id, task)
+                    if not need_full and not need_journal and skipped_snap is None:
+                        # P1-4：仅索引摘要变化（如开始 running / 标失效 / 清 pending），无需重写 15 MiB 明细文件
+                        self._dirty.discard(task_id)
+                        continue
+                    if need_full:
+                        payload: Any = {
+                            "commit_gen": gen_before,
+                            "items": [dict(i) for i in data["items"]],
+                            "empty_dirs": list(data["empty_dirs"]),
+                        }
+                    elif need_journal:
+                        # P1-4：增量日志 JSON 序列化推迟到后台线程执行，不在事件循环拼接字符串
+                        payload = [{**d, "gen": gen_before} for d in deltas]
+                    else:
+                        payload = None
+                    plans.append((task_id, gen_before, full_req_before, need_full, need_journal, payload, jlines, skipped_snap))
+                    if need_full or need_journal:
+                        plan_gen_by_tid[task_id] = gen_before
+                        planned_detail_tids.add(task_id)
+
+                want_index = self._index_dirty or bool(plans) or bool(deletes)
+                was_index_dirty = self._index_dirty
+                idx_gen = self._index_gen
+                already_skipped = set(self._skipped_written)
+                base_written_snap = set(self._base_written)
+                # (tid, cand_snap, fallback_snap, requires_detail_ok, skipped_meta_cand)
+                index_entries: List[Tuple[str, Dict[str, Any], Optional[Dict[str, Any]], bool, Optional[Tuple[int, str]]]] = []
+                if want_index:
+                    for t in sorted(self.tasks.values(), key=lambda x: x.get("created_at", 0)):
+                        tid = t["id"]
+                        if tid in self._deleted:
+                            continue
+                        cand_gen = plan_gen_by_tid.get(tid, self._persisted_detail_gen.get(tid, t.get("persist_gen", 0)))
+                        cand_snap = self._snapshot_task_for_index(t, skipped_written=already_skipped, persist_gen=cand_gen)
+                        fallback_snap = self._persisted_task_snap.get(tid)
+                        # P0-R2：尚未首次落盘或存在未落盘明细修改的任务，必须本次明细写盘成功才能发布新摘要
+                        requires_detail_ok = (
+                            (tid not in base_written_snap)
+                            or (tid in planned_detail_tids)
+                            or bool(self._pending_journal.get(tid))
+                            or (self._full_req_gen.get(tid, 0) > 0)
+                        )
+                        src = t.get("source")
+                        sk_meta_cand: Optional[Tuple[int, str]] = None
+                        if tid not in already_skipped and isinstance(src, dict) and isinstance(src.get("skipped_sha1s"), list) and src["skipped_sha1s"]:
+                            sk_meta_cand = (len(src["skipped_sha1s"]), self._skipped_digest(src["skipped_sha1s"]))
+                        index_entries.append((tid, cand_snap, fallback_snap, requires_detail_ok, sk_meta_cand))
+
+                if not deletes and not plans and not want_index:
+                    break
+                deleted_in_pass = set(self._deleted)
+
+                def _io_batch() -> Tuple[
+                    List[str],
+                    List[Tuple[str, bool, bool, Optional[BaseException]]],
+                    bool,
+                    Dict[str, Dict[str, Any]],
+                    Optional[BaseException],
+                ]:
+                    failed_del: List[str] = []
+                    results: List[Tuple[str, bool, bool, Optional[BaseException]]] = []
+                    batch_skipped_ok: Set[str] = set()
+                    succeeded_detail_tids: Set[str] = set()
+                    failed_tids: Set[str] = set()
+                    wrote_any = False
+                    deleted_any = False
+                    idx_ok = False
+                    committed_snaps: Dict[str, Dict[str, Any]] = {}
+                    idx_err: Optional[BaseException] = None
+                    with self._io_thread_lock:
+                        for del_id in deletes:
+                            try:
+                                self.store.delete(self._detail_rel(del_id))
+                                self.store.delete(self._journal_rel(del_id))
+                                self.store.delete(self._skipped_rel(del_id))
+                                deleted_any = True
+                            except Exception as exc:  # noqa: BLE001
+                                failed_del.append(del_id)
+                                idx_err = idx_err or exc
+                        for task_id, _gen, _freq, need_full, need_journal, payload, _jlines, skipped_snap in plans:
+                            if task_id in self._deleted:
+                                results.append((task_id, False, False, None))
+                                continue
+                            wrote_skipped = False
+                            try:
+                                wrote_skipped = self._write_skipped_if_needed_sync(task_id, skipped_snap)
+                                if wrote_skipped:
+                                    batch_skipped_ok.add(task_id)
+                                if need_full:
+                                    self.store.write(self._detail_rel(task_id), payload)
+                                    self.store.delete(self._journal_rel(task_id))
+                                elif need_journal:
+                                    self.store.append_bytes(self._journal_rel(task_id), self._encode_journal(payload))
+                                results.append((task_id, True, wrote_skipped, None))
+                                if need_full or need_journal:
+                                    succeeded_detail_tids.add(task_id)
+                                wrote_any = True
+                            except Exception as exc:  # noqa: BLE001
+                                failed_tids.add(task_id)
+                                results.append((task_id, False, wrote_skipped, exc))
+                        if want_index and (was_index_dirty or wrote_any or deleted_any) and idx_gen >= self._disk_index_gen:
+                            out_tasks: List[Dict[str, Any]] = []
+                            for tid, cand_snap, fallback_snap, requires_detail_ok, sk_meta_cand in index_entries:
+                                if tid in self._deleted:
+                                    continue
+                                if tid in failed_tids or (requires_detail_ok and tid not in succeeded_detail_tids):
+                                    # P0-4 / P0-R2：明细未成功落盘的任务绝不发布新终态/新计数，沿用上次已落盘摘要（新任务省略）
+                                    if fallback_snap is not None:
+                                        out_tasks.append(fallback_snap)
+                                    continue
+                                snap = cand_snap
+                                if tid in batch_skipped_ok:
+                                    src = snap.get("source")
+                                    if isinstance(src, dict) and "skipped_sha1s" in src:
+                                        src = dict(src)
+                                        src.pop("skipped_sha1s", None)
+                                        src["skipped_sha1s_external"] = True
+                                        if sk_meta_cand is not None:
+                                            src["skipped_sha1s_count"], src["skipped_sha1s_digest"] = sk_meta_cand
+                                        snap = dict(snap)
+                                        snap["source"] = src
+                                out_tasks.append(snap)
+                                committed_snaps[tid] = snap
+                            try:
+                                self.store.write(INDEX_FILE, {"tasks": out_tasks})
+                                self._disk_index_gen = max(self._disk_index_gen, idx_gen)
+                                idx_ok = True
+                            except Exception as exc:  # noqa: BLE001
+                                idx_err = idx_err or exc
+                                committed_snaps.clear()
+                    return failed_del, results, idx_ok, committed_snaps, idx_err
+
+                failed_del, results, idx_ok, committed_snaps, idx_err = await asyncio.to_thread(_io_batch)
+                for del_id in failed_del:
+                    self._pending_deletes.add(del_id)
+                if idx_err is not None:
+                    error = error or idx_err
+
+                any_plan_failed = False
+                for (task_id, gen_before, full_req_before, need_full, need_journal, payload, jlines, skipped_snap), (
+                    _, wrote, wrote_skipped, exc
+                ) in zip(plans, results):
+                    if wrote_skipped and skipped_snap is not None:
+                        self._skipped_written.add(task_id)
+                        self._skipped_meta[task_id] = (len(skipped_snap), self._skipped_digest(skipped_snap))
+                    if exc is not None:
+                        any_plan_failed = True
+                        error = error or exc
+                        # P0-4：无论是全量写还是增量追加失败，下轮均强制原子全量压实（绝不往残缺尾行后继续追加）
+                        self._dirty.add(task_id)
+                        self._pending_journal.pop(task_id, None)
+                        self._full_req_gen[task_id] = max(
+                            self._full_req_gen.get(task_id, 0),
+                            self._dirty_gen.get(task_id, 0),
+                            gen_before,
+                        )
+                        self._index_dirty = True
+                        continue
+                    if wrote:
+                        if need_full or need_journal:
+                            self._persisted_detail_gen[task_id] = max(self._persisted_detail_gen.get(task_id, 0), gen_before)
+                            if task_id in self.tasks:
+                                self.tasks[task_id]["persist_gen"] = self._persisted_detail_gen[task_id]
+                        if need_full:
+                            self._base_written.add(task_id)
+                            self._journal_lines[task_id] = 0
+                            # P0-4：仅清除已被本次快照覆盖的全量压实请求，保留写盘期间新到达的压实请求
+                            if self._full_req_gen.get(task_id, 0) <= full_req_before:
+                                self._full_req_gen.pop(task_id, None)
+                        elif need_journal:
+                            self._journal_lines[task_id] = jlines + (len(payload) if isinstance(payload, list) else 0)
+                        if not idx_ok:
+                            self._index_dirty = True
+                    if (self._dirty_gen.get(task_id, 0) == gen_before
+                            and not self._pending_journal.get(task_id)
+                            and self._full_req_gen.get(task_id, 0) == 0):
+                        self._dirty.discard(task_id)
+
+                if idx_ok:
+                    for tid, snap in committed_snaps.items():
+                        if tid not in self._deleted:
+                            self._persisted_task_snap[tid] = snap
+                    # P2-1：文件删除与新索引均已确认落盘的墓碑立即释放，防止 _deleted 随进程生命周期无限增长
+                    for del_id in deleted_in_pass:
+                        if del_id not in self._pending_deletes:
+                            self._deleted.discard(del_id)
+                    if self._index_gen == idx_gen and not any_plan_failed and not self._pending_deletes:
+                        self._index_dirty = False
+
+                # 若后台写盘期间又有新删除且上次删除没报错，直接走同一套安全逻辑再跑一轮；否则退出循环
+                if not self._pending_deletes or failed_del:
+                    break
+
+            self._evict_cache()
+            if error is not None:
+                raise error
+
+    def _try_commit_group_saved(self, task: Dict[str, Any], items: List[Dict[str, Any]]) -> bool:
+        """P0-1 / P0-R3：向群组台账提交终态结果；群索引未就绪或写入失败均保留待重放标记并持续阻断追更。"""
+        if task.get("kind") != "group" or self.groups is None:
+            task.pop("group_commit_pending", None)
+            return True
+        ready_fn = getattr(self.groups, "is_ready_for_commits", None)
+        if callable(ready_fn) and not ready_fn():
+            task["group_commit_pending"] = True
+            return False
+        tid = task.get("id")
+        if task.get("status") == "cancelled" and isinstance(tid, str) and tid in self._cancel_notified:
+            if task.pop("group_commit_pending", None) is not None:
+                self._touch(task, now=False, full=False)
+            return True
+        try:
+            res = self.groups.record_saved(task, items)
+            ok = res is not False
+        except Exception as exc:  # noqa: BLE001 - 台账写失败绝不影响任务终态，但保留待落账状态
+            self.log.warning(f"[RapidUpload] 写入群组已存台账失败: {type(exc).__name__}: {exc}")
+            ok = False
+        if ok:
+            if task.get("status") == "cancelled" and isinstance(tid, str):
+                self._cancel_notified.add(tid)
+            if task.pop("group_commit_pending", None) is not None:
+                self._touch(task, now=False, full=False)
+            return True
+        task["group_commit_pending"] = True
+        self._touch(task, now=False, full=False)
+        return False
+
+    def replay_pending_group_commits(self) -> int:
+        """P0-1 / P0-R3 / P1-3：重放因停用、异常或重启遗留的 group_commit_pending 任务；
+        按任务隔离读盘异常，单条读盘失败保留 pending 并记告警，绝不终止 _saver、其他任务重放或 close() 收尾。"""
+        if self.groups is None:
+            return 0
+        ready_fn = getattr(self.groups, "is_ready_for_commits", None)
+        if callable(ready_fn) and not ready_fn():
+            return 0
+        replayed = 0
+        for task in list(self.tasks.values()):
+            if not task.get("group_commit_pending") or task.get("kind") != "group":
+                continue
+            tid = task.get("id")
+            if not isinstance(tid, str) or tid in self._finalizing or task.get("status") in ACTIVE_TASK_STATES:
+                continue
+            if task.get("status") in ("interrupted", "auth_expired"):
+                task.pop("group_commit_pending", None)
+                self._touch(task, now=False, full=False)
+                continue
             try:
-                self._flush()
+                if not self._hydrate_skipped(task):
+                    continue
+                data = self._items_of(tid)
+                if data.get("lost"):
+                    continue
+                items_copy = [dict(i) for i in data["items"]]
+            except Exception as exc:  # noqa: BLE001 - 单任务读盘 I/O 异常保留 pending 并继续处理其他任务
+                self.log.warning(
+                    f"[RapidUpload] 读取待落账群组任务 {tid} 明细或跳过名单失败（保留待重放）: {type(exc).__name__}: {exc}"
+                )
+                continue
+            if self._try_commit_group_saved(task, items_copy):
+                replayed += 1
+        if replayed and self._has_async_writer():
+            self._saver_wake.set()
+        return replayed
+
+    async def _saver(self) -> None:
+        while not self._saver_stop.is_set():
+            self._saver_wake.clear()
+            try:
+                await asyncio.wait_for(self._saver_wake.wait(), timeout=SAVE_INTERVAL)
+            except asyncio.TimeoutError:
+                pass
+            if self._saver_stop.is_set():
+                break
+            if self.groups is not None and any(t.get("group_commit_pending") for t in self.tasks.values()):
+                try:
+                    self.replay_pending_group_commits()
+                except Exception as exc:  # noqa: BLE001 - 重放异常绝不终止后台保存协程
+                    self.log.warning(f"[RapidUpload] 重放待落账群组任务失败: {exc}")
+            if not (self._dirty or self._index_dirty or self._pending_deletes):
+                continue
+            try:
+                await self._flush_async(compact=False)
             except Exception as exc:  # noqa: BLE001
                 self.log.warning(f"[RapidUpload] 保存接收任务失败: {exc}")
 
-    def _touch(self, task: Dict[str, Any], *, now: bool = False) -> None:
+    def _touch(self, task: Dict[str, Any], *, now: bool = False, full: bool = False) -> None:
+        tid = task["id"]
         task["updated_at"] = int(time.time())
-        self._dirty.add(task["id"])
+        self._dirty.add(tid)
+        new_gen = self._dirty_gen.get(tid, 0) + 1
+        self._dirty_gen[tid] = new_gen
+        if full:
+            self._full_req_gen[tid] = new_gen
+        self._index_dirty = True
+        self._index_gen += 1
+        self._invalidate_view_cache(tid)
         if now:
-            # 状态已经在内存里改好；落盘失败只记日志（脏标记保留，_saver 每秒重试），
-            # 不能让调用方在状态切换到一半时抛出——那会留下无人负责的 running / queued 任务
-            try:
-                self._flush()
-            except Exception as exc:  # noqa: BLE001
-                self.log.warning(f"[RapidUpload] 保存接收任务失败（稍后重试）: {exc}")
+            if not self._has_async_writer():
+                try:
+                    self._flush()
+                except Exception as exc:  # noqa: BLE001
+                    self.log.warning(f"[RapidUpload] 保存接收任务失败（稍后重试）: {exc}")
+            else:
+                self._saver_wake.set()
+
+    async def _commit_task(self, task: Dict[str, Any], *, full: bool = True) -> None:
+        """异步关键节点持久化（建任务 / 终态 / 取消 / 重试）：在线程落盘且失败不抛出（保留脏标记由 _saver 重试）。"""
+        self._touch(task, now=False, full=full)
+        try:
+            await self._flush_async(compact=False)
+        except Exception as exc:  # noqa: BLE001
+            self.log.warning(f"[RapidUpload] 保存接收任务失败（稍后重试）: {exc}")
+
+    def _record_item_update(self, task: Dict[str, Any], item: Dict[str, Any], idx: int,
+                            old_status: str, new_status: str) -> None:
+        """O(1) 更新内存 counts 并登记一条增量日志（绝不阻塞事件循环）。"""
+        counts = task.get("counts")
+        if not isinstance(counts, dict) or not counts:
+            data = self._items.get(task["id"])
+            counts = self._counts(data["items"]) if data is not None else {k: 0 for k in COUNT_KEYS}
+            task["counts"] = counts
+        elif old_status != new_status:
+            if counts.get(old_status, 0) > 0:
+                counts[old_status] -= 1
+            counts[new_status] = counts.get(new_status, 0) + 1
+        delta: Dict[str, Any] = {"idx": idx, "id": item["id"], "status": new_status}
+        if item.get("message"):
+            delta["message"] = item["message"]
+        if item.get("file_id"):
+            delta["file_id"] = item["file_id"]
+        if item.get("pickcode"):
+            delta["pickcode"] = item["pickcode"]
+        if item.get("parent_id"):
+            delta["parent_id"] = item["parent_id"]
+        self._pending_journal.setdefault(task["id"], []).append(delta)
+        ns = self._non_success.get(task["id"])
+        if ns is not None and idx >= 0:
+            if new_status == "success":
+                ns.pop(idx, None)
+            else:
+                ns[idx] = None
+        self._touch(task, now=False, full=False)
+
+    @staticmethod
+    def _add_warning(task: Dict[str, Any], message: str) -> None:
+        warnings = task.setdefault("warnings", [])
+        omitted = int(task.get("warnings_omitted") or 0)
+        if len(warnings) < MAX_TASK_WARNINGS:
+            warnings.append(message)
+        else:
+            omitted += 1
+            task["warnings_omitted"] = omitted
 
     @staticmethod
     def _counts(items: List[Dict[str, Any]]) -> Dict[str, int]:
@@ -270,7 +1110,11 @@ class ReceiveService:
         if not text:
             raise UserError("请粘贴分享链接或旧分享码")
         if looks_like_codes(text):
-            entries, errors = parse_codes(text)
+            entries, errors, total_errors = (
+                await asyncio.to_thread(parse_codes_detailed, text)
+                if len(text) > PARSE_OFFLOAD_CHARS
+                else parse_codes_detailed(text)
+            )
             if not entries:
                 first = errors[0]["message"] if errors else "没有有效的分享码"
                 raise UserError(f"没有可导入的分享码：{first}", extra={"errors": errors[:50]})
@@ -281,6 +1125,7 @@ class ReceiveService:
                 "items": items,
                 "empty_dirs": [],
                 "errors": errors,
+                "error_count": total_errors,
             }
 
         link = parse_link(text.splitlines()[0])
@@ -356,8 +1201,8 @@ class ReceiveService:
             "need_password": False,
         }
         if src["kind"] == "legacy":
-            out["errors"] = src["errors"][:200]
-            out["error_count"] = len(src["errors"])
+            out["errors"] = src["errors"][: MAX_PARSE_ERRORS + 1]
+            out["error_count"] = src.get("error_count", len(src["errors"]))
         else:
             for key in ("share_id", "relay_host", "relay", "has_pwd", "online", "online_providers",
                         "expire_at", "created_at"):
@@ -369,6 +1214,8 @@ class ReceiveService:
     async def create_task(self, *, text: str, password: str, drive_id: int, parent_id: str,
                           target_label: str = "", selected_item_ids: Optional[List[str]] = None,
                           selected_empty_dirs: Optional[List[str]] = None) -> Dict[str, Any]:
+        if self._closing:
+            raise UserError("插件正在停用，请稍后再试", 503)
         drive_info = require_115_drive(self.ctx, drive_id)
         src = await self.resolve(text, password)
         if src.get("need_password"):
@@ -404,7 +1251,7 @@ class ReceiveService:
             "total_size": sum(i["size"] for i in items),
             "current": [],
             "warnings": [],
-            "counts": {},
+            "counts": {k: (len(items) if k == "pending" else 0) for k in COUNT_KEYS},
         }
         if src["kind"] == "dc115":
             task["source"] = {k: src[k] for k in ("share_id", "relay", "relay_host", "auth_token", "mac_key")}
@@ -415,9 +1262,14 @@ class ReceiveService:
         ]
         self.tasks[task_id] = task
         self._items[task_id] = {"items": task_items, "empty_dirs": list(empty_dirs)}
+        self._touch(task, now=False, full=True)
         self._prune()
-        self._touch(task, now=True)
-        await self._enqueue(task_id)
+        self._evict_cache(protect=task_id)
+        try:
+            await self._commit_task(task, full=True)
+        finally:
+            if task_id in self.tasks and task.get("status") == "queued" and not self._closing:
+                self._enqueue_nowait(task_id)
         return self.public_task(task, include_items=False)
 
     async def create_group_task(self, *, group_id: str, post_id: str, drive_id: int, parent_id: str,
@@ -438,6 +1290,8 @@ class ReceiveService:
         preloaded：2.16 调用方刚经 load_manifest 验证过的 (帖子信息, 清单)；属于同一帖子且版本不落后于
         本地已知最新 revision 时直接复用，不再二次请求 Relay（远程 /save 要在 Relay 15 秒超时内回执）。
         """
+        if self._closing:
+            raise UserError("插件正在停用，请稍后再试", 503)
         if self.groups is None:
             raise UserError("群组功能未启用，无法从群组秒存")
         # R2-P2-03：在写入任何元数据前先完成同步身份与帖子 ID 合法性校验，避免非法请求污染 group_saved_meta.json
@@ -565,7 +1419,7 @@ class ReceiveService:
                 "total_size": sum(i["size"] for i in items),
                 "current": [],
                 "warnings": [],
-                "counts": {},
+                "counts": {k: (len(items) if k == "pending" else 0) for k in COUNT_KEYS},
                 "source": source,
                 # 2.13：自动追更任务单独计入 MAX_AUTO_TASKS 历史池，不挤占手动接收的 MAX_TASKS 条历史
                 "auto_follow": bool(auto_follow),
@@ -577,10 +1431,15 @@ class ReceiveService:
             ]
             self.tasks[task_id] = task
             self._items[task_id] = {"items": task_items, "empty_dirs": empty_dirs}
+            self._touch(task, now=False, full=True)
             registered = True
             self._prune()
-            self._touch(task, now=True)
-            await self._enqueue(task_id)
+            self._evict_cache(protect=task_id)
+            try:
+                await self._commit_task(task, full=True)
+            finally:
+                if task_id in self.tasks and task.get("status") == "queued" and not self._closing:
+                    self._enqueue_nowait(task_id)
             return self.public_task(task, include_items=False)
         finally:
             rem = self._inflight_creates.get(post_key, 0) - 1
@@ -623,6 +1482,8 @@ class ReceiveService:
             finished = sorted(
                 (t for t in pool
                  if t.get("status") not in ACTIVE_TASK_STATES
+                 and t.get("id") not in self._finalizing
+                 and not t.get("group_commit_pending")
                  and (auto or not self._is_protected_recoverable(t))),
                 key=lambda t: t.get("created_at", 0),
             )
@@ -630,28 +1491,53 @@ class ReceiveService:
                 self._delete_files(task["id"])
 
     def _delete_files(self, task_id: str) -> None:
+        self._deleted.add(task_id)
         self.tasks.pop(task_id, None)
         self._items.pop(task_id, None)
         self._dirty.discard(task_id)
+        self._full_req_gen.pop(task_id, None)
+        self._base_written.discard(task_id)
+        self._skipped_written.discard(task_id)
+        self._skipped_meta.pop(task_id, None)
+        self._persisted_detail_gen.pop(task_id, None)
+        self._persisted_task_snap.pop(task_id, None)
+        self._pending_journal.pop(task_id, None)
+        self._journal_lines.pop(task_id, None)
+        self._dirty_gen.pop(task_id, None)
+        self._non_success.pop(task_id, None)
+        self._invalidate_view_cache(task_id)
         self._cancel_notified.discard(task_id)
-        self.store.delete(f"{TASK_DIR}/{safe_name(task_id)}.json")
+        self._pending_deletes.add(task_id)
         self._index_dirty = True
+        self._index_gen += 1
+        if not self._has_async_writer():
+            try:
+                self._delete_disk_sync(task_id)
+                self._pending_deletes.discard(task_id)
+            except Exception as exc:  # noqa: BLE001
+                self.log.warning(f"[RapidUpload] 删除任务明细失败（稍后重试）: {exc}")
+        else:
+            self._saver_wake.set()
 
     def _notify_group_cancelled(self, task: Dict[str, Any]) -> None:
-        """R4-P1-01：排队取消 / 协程首步前取消不会走 _run_task finally，统一触发一次群组取消回调持久化取消版本。"""
+        """R4-P1-01 / P0-R3：排队取消 / 协程首步前取消走统一的待落账提交，确保持久化取消版本可重试恢复。"""
         if task.get("kind") != "group" or self.groups is None:
             return
         tid = task.get("id")
         if not isinstance(tid, str) or tid in self._cancel_notified:
             return
-        self._cancel_notified.add(tid)
         data = self._items.get(tid) or {}
-        try:
-            self.groups.record_saved(task, data.get("items") or [])
-        except Exception as exc:  # noqa: BLE001 - 回调失败不能影响取消终态
-            self.log.warning(f"[RapidUpload] 通知群组任务取消失败: {type(exc).__name__}: {exc}")
+        final_items = [] if data.get("lost") else [dict(i) for i in (data.get("items") or [])]
+        self._try_commit_group_saved(task, final_items)
 
-    def public_task(self, task: Dict[str, Any], include_items: bool = True) -> Dict[str, Any]:
+    def public_task(
+        self,
+        task: Dict[str, Any],
+        include_items: bool = True,
+        *,
+        exclude_status: Optional[str] = None,
+        items_limit: Optional[int] = None,
+    ) -> Dict[str, Any]:
         out = {k: v for k, v in task.items() if k != "source"}
         source = task.get("source") or {}
         out["share_id"] = source.get("share_id")
@@ -660,15 +1546,84 @@ class ReceiveService:
         out["group_id"] = source.get("group_id")
         out["post_id"] = source.get("post_id")
         out["revision"] = source.get("revision")
-        data = self._items.get(task["id"]) if not include_items else self._items_of(task["id"])
-        if data is not None:
-            out["counts"] = self._counts(data["items"])
-        if include_items:
-            out["items"] = [
-                {k: i.get(k) for k in ("id", "path", "size", "status", "message")}
-                for i in data["items"]
-            ]
-            out["empty_dirs"] = data["empty_dirs"]
+        tid = task["id"]
+        if tid in self._finalizing:
+            out["status"] = "running"
+        if isinstance(out.get("warnings"), list) and len(out["warnings"]) > MAX_TASK_WARNINGS:
+            extra = len(out["warnings"]) - MAX_TASK_WARNINGS + int(task.get("warnings_omitted") or 0)
+            out["warnings"] = list(out["warnings"][:MAX_TASK_WARNINGS])
+            out["warnings_omitted"] = extra
+        gen = self._dirty_gen.get(tid, task.get("persist_gen", 0) if is_int(task.get("persist_gen")) else 0)
+        out["view_gen"] = gen
+        cache_key = (tid, gen, exclude_status, items_limit)
+        cached_view = self._view_cache.get(cache_key) if include_items else None
+        if cached_view is not None:
+            # 真正 LRU：命中时移到队尾
+            self._view_cache[cache_key] = self._view_cache.pop(cache_key)
+            if self._counts_valid(task):
+                out["counts"] = dict(task["counts"])
+            elif "counts" in cached_view:
+                out["counts"] = dict(cached_view["counts"])
+            if cached_view.get("lost"):
+                out["lost"] = True
+            out["items"] = [dict(i) for i in cached_view["items"]]
+            out["items_truncated"] = cached_view["items_truncated"]
+            out["empty_dirs_count"] = cached_view["empty_dirs_count"]
+            out["empty_dirs"] = list(cached_view["empty_dirs"])
+            return out
+
+        data = self._items.get(tid) if not include_items else self._items_of(tid)
+        if self._counts_valid(task):
+            out["counts"] = dict(task["counts"])
+        elif data is not None and not data.get("lost"):
+            task["counts"] = self._counts(data["items"])
+            out["counts"] = dict(task["counts"])
+        if include_items and data is not None:
+            if data.get("lost"):
+                out["lost"] = True
+            filtered: List[Dict[str, Any]] = []
+            truncated = False
+            items_list = data["items"]
+            if exclude_status == "success":
+                ns = self._non_success.get(tid)
+                if ns is None:
+                    ns = {i: None for i, it in enumerate(items_list) if it.get("status") != "success"}
+                    self._non_success[tid] = ns
+                for pos in ns:
+                    if pos >= len(items_list):
+                        continue
+                    item = items_list[pos]
+                    if item.get("status") == "success":
+                        continue
+                    if items_limit is not None and len(filtered) >= items_limit:
+                        truncated = True
+                        break
+                    filtered.append({k: item.get(k) for k in ("id", "path", "size", "status", "message")})
+            else:
+                for item in items_list:
+                    if exclude_status and item.get("status") == exclude_status:
+                        continue
+                    if items_limit is not None and len(filtered) >= items_limit:
+                        truncated = True
+                        break
+                    filtered.append({k: item.get(k) for k in ("id", "path", "size", "status", "message")})
+            out["items"] = filtered
+            out["items_truncated"] = truncated
+            out["empty_dirs_count"] = len(data["empty_dirs"])
+            if exclude_status is None and items_limit is None:
+                out["empty_dirs"] = list(data["empty_dirs"])
+            else:
+                out["empty_dirs"] = list(data["empty_dirs"][: (items_limit or MAX_TASK_WARNINGS)])
+            if not data.get("lost") and (items_limit is not None or len(filtered) <= 5000):
+                if len(self._view_cache) >= VIEW_CACHE_MAX:
+                    self._view_cache.pop(next(iter(self._view_cache)), None)
+                self._view_cache[cache_key] = {
+                    "items": [dict(i) for i in filtered],
+                    "items_truncated": truncated,
+                    "empty_dirs_count": out["empty_dirs_count"],
+                    "empty_dirs": list(out["empty_dirs"]),
+                    "counts": dict(out["counts"]) if isinstance(out.get("counts"), dict) else {},
+                }
         return out
 
     def list_tasks(self) -> List[Dict[str, Any]]:
@@ -681,19 +1636,30 @@ class ReceiveService:
             raise UserError("任务不存在", 404)
         return task
 
-    async def _enqueue(self, task_id: str) -> None:
+    def _enqueue_nowait(self, task_id: str) -> None:
         if task_id in self._enqueued:
             return
         self._enqueued.add(task_id)
-        await self._queue.put(task_id)
+        self._queue.put_nowait(task_id)
+
+    async def _enqueue(self, task_id: str) -> None:
+        self._enqueue_nowait(task_id)
 
     async def retry(self, task_id: str) -> Dict[str, Any]:
+        if self._closing:
+            raise UserError("插件正在停用，请稍后再试", 503)
         task = self.get_task(task_id)
-        if task["status"] in ACTIVE_TASK_STATES:
+        if task["status"] in ACTIVE_TASK_STATES or task_id in self._finalizing:
             raise UserError("任务正在进行中")
+        if task.get("group_commit_pending"):
+            self.replay_pending_group_commits()
+            if task.get("group_commit_pending"):
+                raise UserError("任务的群组台账尚未落盘，请稍后再试", 409)
         if task.get("kind") == "group" and self.groups is not None \
                 and not self.groups.matches_identity(task.get("source") or {}):
             raise UserError("该群的成员身份已更换，无法继续旧身份的接收任务", 409)
+        if not self._hydrate_skipped(task):
+            raise UserError("任务的跳过文件名单文件丢失或损坏，无法安全继续；请删除此任务后重新从群组选择保存")
         data = self._items_of(task_id)
         if data.get("lost"):
             raise UserError(LOST_MESSAGE)
@@ -701,37 +1667,63 @@ class ReceiveService:
             if item["status"] in RETRY_STATUSES:
                 item["status"] = "pending"
                 item["message"] = ""
+        # P1-R2：确保修改后的明细留在 _items 缓存中且立即标记脏，避免在缓存压力下被淘汰丢失修改
+        self._items[task_id] = data
+        self._non_success.pop(task_id, None)
+        task["counts"] = self._counts(data["items"])
         task["status"] = "queued"
         task["message"] = ""
         task["warnings"] = []
+        task.pop("warnings_omitted", None)
         task.pop("cancel_requested", None)              # R3-P1-01：重试前清掉临时取消标记
         self._cancel_notified.discard(task_id)
-        self._touch(task, now=True)
-        await self._enqueue(task_id)
+        self._pending_journal.pop(task_id, None)
+        self._touch(task, now=False, full=True)
+        try:
+            await self._commit_task(task, full=True)
+        finally:
+            if task_id in self.tasks and task.get("status") == "queued" and not self._closing:
+                self._enqueue_nowait(task_id)
         return self.public_task(task, include_items=False)
 
     async def cancel(self, task_id: str) -> Dict[str, Any]:
         task = self.get_task(task_id)
         if task["status"] == "queued":
-            task["status"] = "cancelled"
-            task["message"] = "已取消"
-            task["finished_at"] = int(time.time())
-            task.pop("cancel_requested", None)          # R3-P1-01：直接进入终态，不遗留临时取消标记
-            self._touch(task, now=True)
-            self._notify_group_cancelled(task)          # R4-P1-01：排队取消也持久化追更取消版本
+            self._finalizing.add(task_id)
+            try:
+                task["status"] = "cancelled"
+                task["message"] = "已取消"
+                task["finished_at"] = int(time.time())
+                task.pop("cancel_requested", None)          # R3-P1-01：直接进入终态，不遗留临时取消标记
+                if task.get("kind") == "group" and self.groups is not None:
+                    task["group_commit_pending"] = True
+                await self._commit_task(task, full=True)
+                self._notify_group_cancelled(task)          # R4-P1-01：排队取消也持久化追更取消版本
+            finally:
+                self._finalizing.discard(task_id)
         elif task["status"] == "running" and self._current_id == task_id and self._current is not None:
             task["cancel_requested"] = True
             self._current.cancel()
             await asyncio.gather(self._current, return_exceptions=True)
             # R2-P1-06 / R4-P1-01：若在 _run_task 首个执行步之前被取消，其 finally 不会运行，这里补齐终态并通知一次
             if task.get("status") != "cancelled":
-                task["status"] = "cancelled"
-                task["message"] = "已取消"
-                task["current"] = []
-                task["finished_at"] = int(time.time())
-                task.pop("cancel_requested", None)
-                self._touch(task, now=True)
-            self._notify_group_cancelled(task)
+                self._finalizing.add(task_id)
+                try:
+                    task["status"] = "cancelled"
+                    task["message"] = "已取消"
+                    task["current"] = []
+                    task["finished_at"] = int(time.time())
+                    task.pop("cancel_requested", None)
+                    if task.get("kind") == "group" and self.groups is not None:
+                        task["group_commit_pending"] = True
+                    await self._commit_task(task, full=True)
+                    self._notify_group_cancelled(task)
+                finally:
+                    self._finalizing.discard(task_id)
+            else:
+                if self._inflight_flushes:
+                    await asyncio.gather(*list(self._inflight_flushes), return_exceptions=True)
+                self._notify_group_cancelled(task)
         return self.public_task(task, include_items=False)
 
     def cancel_group_tasks(self, gid: str) -> int:
@@ -774,24 +1766,63 @@ class ReceiveService:
                           f"标记失效 {invalidated} 个")
         return count
 
-    def delete(self, task_id: str) -> None:
+    def _prepare_delete(self, task_id: str) -> Optional[Tuple[str, str]]:
         task = self.get_task(task_id)
-        if task["status"] in ACTIVE_TASK_STATES:
+        if task["status"] in ACTIVE_TASK_STATES or task_id in self._finalizing:
             raise UserError("任务正在进行中，请先取消")
+        if task.get("group_commit_pending") and self.groups is not None:
+            self.replay_pending_group_commits()
+        # P1-1：自动追更取消任务的 cancelled_follow_revision 尚未成功落账前拒绝删除，防止丢失取消意图
+        if task.get("group_commit_pending") and task.get("auto_follow") and task.get("status") == "cancelled":
+            raise UserError("该自动追更任务的取消状态尚未写入台账，请等待磁盘恢复后再删除，以免重新触发同版本追更", 409)
         status = task.get("status")
+        had_pending_commit = bool(task.get("group_commit_pending"))
         source = task.get("source") if isinstance(task, dict) else None
         is_manual_group = (
             task.get("kind") == "group" and not task.get("auto_follow")
             and isinstance(source, dict) and source.get("kind") == "group"
         )
         self._delete_files(task_id)
-        self._flush()
-        # R4-P1-02：用户显式删除放弃中断/登录失效的手动部分保存任务后，解除其对同帖追更的延后阻塞
-        if is_manual_group and status in ("interrupted", "auth_expired") and source.get("skipped_sha1s"):
+        if is_manual_group and (
+            had_pending_commit
+            or (status in ("interrupted", "auth_expired")
+                and (source.get("skipped_sha1s") or source.get("skipped_sha1s_lost") or source.get("skipped_sha1s_external")))
+        ):
             gid, pid = source.get("group_id"), source.get("post_id")
-            sync = getattr(self.groups, "sync", None) if self.groups is not None else None
-            if isinstance(gid, str) and isinstance(pid, str) and sync is not None and hasattr(sync, "schedule_pending_if_idle"):
-                sync.schedule_pending_if_idle(gid, pid)
+            if isinstance(gid, str) and isinstance(pid, str):
+                return gid, pid
+        return None
+
+    def _after_delete_notify(self, unblock: Optional[Tuple[str, str]]) -> None:
+        if unblock is None or self.groups is None:
+            return
+        sync = getattr(self.groups, "sync", None)
+        if sync is not None and hasattr(sync, "schedule_pending_if_idle"):
+            sync.schedule_pending_if_idle(unblock[0], unblock[1])
+
+    async def delete_async(self, task_id: str) -> None:
+        """P1-1 / P2-1 生产异步删除：通过统一单写入者确认本次删除的文件清理与索引写入全部落盘后再返回；
+        无关任务的明细写盘失败不阻断本删除，但若本次删除自身的文件删除或索引写入未提交必须报错。"""
+        unblock = self._prepare_delete(task_id)
+        flush_err: Optional[Exception] = None
+        try:
+            await self._flush_async(compact=False)
+        except Exception as exc:  # noqa: BLE001
+            flush_err = exc
+        if task_id in self._deleted or task_id in self._pending_deletes:
+            self.log.warning(f"[RapidUpload] 删除任务 {task_id} 持久化未完成: {flush_err}")
+            raise UserError(f"删除任务记录失败（持久化未完成）：{flush_err or '磁盘写入失败'}", 500) from flush_err
+        if flush_err is not None:
+            self.log.warning(f"[RapidUpload] 删除任务 {task_id} 已落盘，但同批其他任务写盘异常（稍后重试）: {flush_err}")
+        self._after_delete_notify(unblock)
+
+    def delete(self, task_id: str) -> None:
+        unblock = self._prepare_delete(task_id)
+        if not self._has_async_writer():
+            self._flush()
+        else:
+            self._saver_wake.set()
+        self._after_delete_notify(unblock)
 
     # ── 执行 ──
 
@@ -812,29 +1843,42 @@ class ReceiveService:
                 if self._closing and not self._current.done():
                     self._current.cancel()
                 if task.get("status") == "running":
-                    task["status"] = "cancelled" if task.get("cancel_requested") else "interrupted"
-                    if not task.get("message"):
-                        task["message"] = "已取消" if task["status"] == "cancelled" else "插件已停用，任务已中断"
-                    task["current"] = []
-                    task["finished_at"] = int(time.time())
-                    task.pop("cancel_requested", None)
-                    self._touch(task, now=True)
-                    if task["status"] == "cancelled":
-                        self._notify_group_cancelled(task)
+                    self._finalizing.add(task_id)
+                    try:
+                        task["status"] = "cancelled" if task.get("cancel_requested") else "interrupted"
+                        if not task.get("message"):
+                            task["message"] = "已取消" if task["status"] == "cancelled" else "插件已停用，任务已中断"
+                        task["current"] = []
+                        task["finished_at"] = int(time.time())
+                        task.pop("cancel_requested", None)
+                        if task["status"] == "cancelled" and task.get("kind") == "group" and self.groups is not None:
+                            task["group_commit_pending"] = True
+                        await self._commit_task(task, full=True)
+                        if task["status"] == "cancelled":
+                            self._notify_group_cancelled(task)
+                    finally:
+                        self._finalizing.discard(task_id)
                 self._current = None
                 self._current_id = None
 
     async def _run_task(self, task: Dict[str, Any]) -> None:
         # R2-P1-06：进入执行前再核对一次取消标记，避免已取消任务被误切回 running
         if task.get("status") == "cancelled" or task.get("cancel_requested"):
-            task["status"] = "cancelled"
-            if not task.get("message"):
-                task["message"] = "已取消"
-            task["current"] = []
-            task["finished_at"] = int(time.time())
-            task.pop("cancel_requested", None)
-            self._touch(task, now=True)
-            self._notify_group_cancelled(task)
+            tid = task["id"]
+            self._finalizing.add(tid)
+            try:
+                task["status"] = "cancelled"
+                if not task.get("message"):
+                    task["message"] = "已取消"
+                task["current"] = []
+                task["finished_at"] = int(time.time())
+                task.pop("cancel_requested", None)
+                if task.get("kind") == "group" and self.groups is not None:
+                    task["group_commit_pending"] = True
+                await self._commit_task(task, full=True)
+                self._notify_group_cancelled(task)
+            finally:
+                self._finalizing.discard(tid)
             return
         # 进入 try 之前不能有任何可能抛错的步骤：finally 是把任务从 running 改成终态的唯一出口
         final_status, message = "done", ""
@@ -844,9 +1888,11 @@ class ReceiveService:
             task["message"] = ""
             task.pop("cancel_requested", None)
             data = self._items_of(task["id"])
-            self._touch(task, now=True)
             if data.get("lost"):
                 raise UserError(LOST_MESSAGE)
+            if not self._counts_valid(task):
+                task["counts"] = self._counts(data["items"])
+            await self._commit_task(task, full=False)
             if task.get("kind") == "group" and self.groups is not None \
                     and not self.groups.matches_identity(task.get("source") or {}):
                 raise UserError("该群的成员身份已更换，旧身份的接收任务已停止", 409)
@@ -871,21 +1917,27 @@ class ReceiveService:
             self.log.warning(f"[RapidUpload] 接收任务异常: {type(exc).__name__}: {exc}")
             final_status, message = "failed", f"任务出错：{exc}"
         finally:
-            task["status"] = final_status
-            if message:
-                task["message"] = message
-            task["current"] = []
-            task["finished_at"] = int(time.time())
-            task.pop("cancel_requested", None)
-            self._touch(task, now=True)
-            if task.get("kind") == "group" and self.groups is not None:
-                if final_status == "cancelled" and isinstance(task.get("id"), str):
-                    self._cancel_notified.add(task["id"])
-                data = self._items.get(task["id"]) or {}
-                try:
-                    self.groups.record_saved(task, data.get("items") or [])
-                except Exception as exc:  # noqa: BLE001 - 台账写失败不能影响任务终态
-                    self.log.warning(f"[RapidUpload] 写入群组已存台账失败: {type(exc).__name__}: {exc}")
+            tid = task["id"]
+            # P0-5A / P0-R3：在终态写盘与群组落账全部完成前维持内部 finalizing 守卫并拍下不可变条目快照，
+            # 同时在落盘前持久化 group_commit_pending=True；即使期间停用/崩溃/落账失败，重启或恢复后
+            # 仍能自动重放 record_saved() 并在落账前持续阻断同帖自动追更
+            self._finalizing.add(tid)
+            try:
+                cur_data = self._items.get(tid) or {}
+                final_items = [] if cur_data.get("lost") else [dict(i) for i in (cur_data.get("items") or [])]
+                task["status"] = final_status
+                if message:
+                    task["message"] = message
+                task["current"] = []
+                task["finished_at"] = int(time.time())
+                task.pop("cancel_requested", None)
+                if task.get("kind") == "group" and self.groups is not None and final_status in ("done", "failed", "cancelled"):
+                    task["group_commit_pending"] = True
+                await self._commit_task(task, full=True)
+                if task.get("kind") == "group" and self.groups is not None:
+                    self._try_commit_group_saved(task, final_items)
+            finally:
+                self._finalizing.discard(tid)
 
     async def _build_engine(self, task: Dict[str, Any], data: Dict[str, Any]) -> "_Engine":
         target = task["target"]
@@ -940,8 +1992,30 @@ class _Engine:
         self.dir_errors: Dict[str, str] = {}
         self.dir_locks: Dict[str, asyncio.Lock] = {}
         self.listings: Dict[str, Dict[str, List[Tuple[bool, str, str, str]]]] = {}
+        self.list_errors: Dict[str, str] = {}
         self.list_locks: Dict[str, asyncio.Lock] = {}
+        self._item_idx: Dict[int, int] = {id(it): idx for idx, it in enumerate(data.get("items") or ())}
+        self._multi_child_dirs: Set[str] = self._compute_multi_child_dirs(data)
         self.auth_failed = False
+
+    @staticmethod
+    def _compute_multi_child_dirs(data: Dict[str, Any]) -> Set[str]:
+        """P1-2：找出包含 >=2 个直接子目录的父目录路径，建子目录前主动预热该父目录缓存以 O(1) 复用已有子目录。"""
+        children: Dict[str, Set[str]] = {}
+        dir_paths: Set[str] = set()
+        for rel in data.get("empty_dirs") or ():
+            if rel:
+                dir_paths.add(rel)
+        for it in data.get("items") or ():
+            rel_dir, _ = _split(it.get("path", ""))
+            if rel_dir:
+                dir_paths.add(rel_dir)
+        for rel in dir_paths:
+            cur = ""
+            for part in rel.split("/"):
+                children.setdefault(cur, set()).add(part)
+                cur = f"{cur}/{part}" if cur else part
+        return {parent for parent, subs in children.items() if len(subs) >= 2}
 
     # 目录
 
@@ -964,12 +2038,27 @@ class _Engine:
             return self.dir_ids[rel]
         if rel in self.dir_errors:
             raise _DirError(self.dir_errors[rel])
+        parent_rel = rel.rpartition("/")[0]
+        if (parent_rel in self._multi_child_dirs
+                and parent_id not in self.listings
+                and parent_id not in self.list_errors):
+            try:
+                await self.listing(parent_id)
+            except _DirError:
+                pass  # 预热列举失败时仍允许 ensure_dir 尝试建目录，并已缓存 list_errors 防止文件级重复列举
         lock = self.dir_locks.setdefault(rel, asyncio.Lock())
         async with lock:
             if rel in self.dir_ids:
                 return self.dir_ids[rel]
             if rel in self.dir_errors:
                 raise _DirError(self.dir_errors[rel])
+            # 若父目录列表已缓存且同名目录已存在，直接复用 ID（省掉重复 ensure_dir）
+            cached_parent = self.listings.get(parent_id)
+            if cached_parent is not None:
+                for is_dir, _sha1, _pc, fid in cached_parent.get(name, ()):
+                    if is_dir and fid:
+                        self.dir_ids[rel] = fid
+                        return fid
             try:
                 dir_id = await self.ensure_dir(parent_id, name)
             except asyncio.CancelledError:
@@ -987,32 +2076,79 @@ class _Engine:
                 self.dir_errors[rel] = message
                 raise _DirError(message)
             self.dir_ids[rel] = str(dir_id)
+            if cached_parent is not None:
+                cached_parent.setdefault(name, []).append((True, "", "", self.dir_ids[rel]))
             return self.dir_ids[rel]
+
+    @staticmethod
+    def _is_transient_list_error(exc: Exception) -> bool:
+        """P2-2：仅对明确瞬时网络/超时/限流/HTTP 5xx 错做重试；HTTP 400/403/404 与非网络 OSError 不重复请求。"""
+        if is_rate_limit_error(exc):
+            return True
+        if isinstance(exc, aiohttp.ClientResponseError):
+            return exc.status == 429 or exc.status >= 500
+        return isinstance(exc, (aiohttp.ClientConnectionError, aiohttp.ServerTimeoutError,
+                                TimeoutError, ConnectionError))
 
     async def listing(self, dir_id: str) -> Dict[str, List[Tuple[bool, str, str, str]]]:
         if dir_id in self.listings:
             return self.listings[dir_id]
+        if dir_id in self.list_errors:
+            raise _DirError(self.list_errors[dir_id])
         lock = self.list_locks.setdefault(dir_id, asyncio.Lock())
         async with lock:
-            if dir_id not in self.listings:
-                index: Dict[str, List[Tuple[bool, str, str, str]]] = {}
-                for f in await self.list_files(dir_id):
-                    sha1 = getattr(f, "content_hash", None) or ""
-                    # (is_dir, sha1, pickcode, file_id)：已存台账 / 自动保种零开销取 pickcode（设计 §4.2 第 4 条）
-                    index.setdefault(f.name, []).append((bool(f.is_dir), str(sha1).lower(), file_pickcode(f),
-                        str(getattr(f, "id", "") or "")))
-                self.listings[dir_id] = index
+            if dir_id in self.listings:
+                return self.listings[dir_id]
+            if dir_id in self.list_errors:
+                raise _DirError(self.list_errors[dir_id])
+            # P1-R6：瞬时网络/限流错误先有界退避重试，重试耗尽或确定性错误再缓存为本任务目录级失败
+            retry_delays = (0.5, 1.5)
+            rows = None
+            for attempt in range(len(retry_delays) + 1):
+                try:
+                    rows = await self.list_files(dir_id)
+                    break
+                except (asyncio.CancelledError, HostTooOld, _AuthExpired):
+                    raise
+                except Exception as exc:  # noqa: BLE001
+                    if is_auth_error(exc):
+                        raise _AuthExpired() from None
+                    if attempt < len(retry_delays) and self._is_transient_list_error(exc):
+                        await asyncio.sleep(retry_delays[attempt])
+                        continue
+                    msg = f"读取目标目录失败：{exc}"
+                    self.list_errors[dir_id] = msg
+                    raise _DirError(msg) from None
+            index: Dict[str, List[Tuple[bool, str, str, str]]] = {}
+            for f in (rows or ()):
+                sha1 = getattr(f, "content_hash", None) or ""
+                # (is_dir, sha1, pickcode, file_id)：已存台账 / 自动保种零开销取 pickcode（设计 §4.2 第 4 条）
+                index.setdefault(f.name, []).append((bool(f.is_dir), str(sha1).lower(), file_pickcode(f),
+                    str(getattr(f, "id", "") or "")))
+            self.listings[dir_id] = index
             return self.listings[dir_id]
 
     # 主循环
 
     async def run(self) -> None:
-        for rel in self.data["empty_dirs"]:
-            try:
-                await self.ensure_path(rel)
-            except _DirError as exc:
-                self.task.setdefault("warnings", []).append(str(exc))
-        pending = [i for i in self.data["items"] if i["status"] == "pending"]
+        empty_dirs = self.data["empty_dirs"]
+        if empty_dirs:
+            total_dirs = len(empty_dirs)
+            for idx, rel in enumerate(empty_dirs, start=1):
+                if self.auth_failed:
+                    break
+                self.task["current"] = [f"创建目录 ({idx}/{total_dirs}): {rel}"]
+                try:
+                    await self.ensure_path(rel)
+                except _DirError as exc:
+                    self.svc._add_warning(self.task, str(exc))
+                except _AuthExpired:
+                    self.auth_failed = True
+                    break
+            self.task["current"] = []
+        if self.auth_failed:
+            return
+        pending = [item for item in self.data["items"] if item["status"] == "pending"]
         concurrency = max(1, int(self.svc.get_settings().get("receiver_concurrency", 1)))
         queue = list(reversed(pending))
 
@@ -1035,15 +2171,17 @@ class _Engine:
         except BaseExceptionGroup as errors:
             raise errors.exceptions[0] from None
 
-    def _mark(self, item: Dict[str, Any], status: str, message: str = "", file_id: str = "") -> None:
+    def _mark(self, item: Dict[str, Any], idx: int, status: str, message: str = "", file_id: str = "") -> None:
+        old_status = item.get("status", "pending")
         item["status"] = status
         item["message"] = message
         if file_id:
             item["file_id"] = file_id
-        self.svc._touch(self.task)
+        self.svc._record_item_update(self.task, item, idx, old_status, status)
 
     async def process(self, item: Dict[str, Any]) -> bool:
         """处理单个文件；返回是否真正调用了 115 秒传（决定是否需要间隔）。"""
+        idx = self._item_idx.get(id(item), -1)
         rel_dir, name = _split(item["path"])
         current = self.task.setdefault("current", [])
         current.append(item["path"])
@@ -1052,31 +2190,31 @@ class _Engine:
                 dir_id = await self.ensure_path(rel_dir)
                 listing = await self.listing(dir_id)
             except _DirError as exc:
-                self._mark(item, "failed", str(exc))
+                self._mark(item, idx, "failed", str(exc))
                 return False
             except (_AuthExpired, HostTooOld, asyncio.CancelledError):
                 raise
             except Exception as exc:  # noqa: BLE001
                 if is_auth_error(exc):
                     raise _AuthExpired() from None
-                self._mark(item, "failed", f"读取目标目录失败：{exc}")
+                self._mark(item, idx, "failed", f"读取目标目录失败：{exc}")
                 return False
             same = [e for e in listing.get(name, []) if not e[0] and e[1] == item["sha1"]]
             if same:
                 # 已有同内容文件：也记下 pickcode / 所在目录，供已存台账与自动保种使用（设计 §4.2 第 4 条）
                 item["pickcode"], item["parent_id"] = same[0][2], dir_id
-                self._mark(item, "skipped", "目标目录已有同名且内容相同的文件", same[0][3])
+                self._mark(item, idx, "skipped", "目标目录已有同名且内容相同的文件", same[0][3])
                 return False
             status, message, file_id = await self.upload(item, dir_id, name)
             if status == "success":
                 item["parent_id"] = dir_id
-            self._mark(item, status, message, file_id)
+            self._mark(item, idx, status, message, file_id)
             if status == "success":
                 listing.setdefault(name, []).append((False, item["sha1"], item.get("pickcode", ""), file_id))
             return True
         except _AuthExpired:
             self.auth_failed = True
-            self._mark(item, "auth_expired", "目标 115 网盘登录已失效")
+            self._mark(item, idx, "auth_expired", "目标 115 网盘登录已失效")
             return False
         finally:
             if item["path"] in current:

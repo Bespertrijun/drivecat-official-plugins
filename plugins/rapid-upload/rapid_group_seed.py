@@ -27,6 +27,7 @@ RANGE_WINDOW_SECONDS = 3600
 VERIFY_INTERVAL = 600          # 同一文件两次「源文件是否还在」核查的最小间隔（秒）
 MAX_CLAIM_DIRS = 5000          # 认领补种只扫用户选中的目录，且有上限，绝不全盘扫描
 MAX_CLAIM_FILES = 50000
+MAX_SEED_RANGES_BYTES = 58 * 1024  # 单帖保种区间字符预算：确保单帧 group_register < 60 KiB（Relay 64 KiB 帧上限）
 
 Key = Tuple[str, str]          # (group_id, post_id)
 
@@ -76,10 +77,18 @@ class SeedManager:
         return self._cache[key]
 
     def posts(self, gid: str) -> List[str]:
-        """本机在该群有保种映射的帖子。"""
+        """本机在该群有保种映射的帖子（逐帖隔离读盘异常，单帖文件故障不中断整群枚举）。"""
         if gid not in self._listed:
-            for pid in self.svc.gstore.list_post_files(gid, "seeding"):
-                self.get(gid, pid)
+            try:
+                pids = self.svc.gstore.list_post_files(gid, "seeding")
+            except Exception as exc:  # noqa: BLE001
+                self.log.warning(f"[RapidUpload] 枚举群 {gid} 保种映射目录失败: {exc}")
+                pids = []
+            for pid in pids:
+                try:
+                    self.get(gid, pid)
+                except Exception as exc:  # noqa: BLE001
+                    self.log.warning(f"[RapidUpload] 读取群 {gid} 帖子 {pid} 保种映射失败，已跳过: {exc}")
             self._listed.add(gid)
         return sorted(pid for (g, pid), data in self._cache.items() if g == gid and data)
 
@@ -195,13 +204,52 @@ class SeedManager:
     def mark_register(self, gid: str, pid: str) -> None:
         self._to_register.add((gid, pid))
 
+    def _safe_alert(self, gid: str, kind: str, message: str, **kwargs: Any) -> None:
+        add_alert = getattr(self.svc, "add_alert", None)
+        if not callable(add_alert):
+            return
+        try:
+            add_alert(gid, kind, message, **kwargs)
+        except Exception as exc:  # noqa: BLE001 - 告警写盘失败绝不能打断其他帖子保种注册
+            self.log.warning(f"[RapidUpload] 写入群 {gid} 告警 {kind} 失败: {exc}")
+
     def entry(self, gid: str, pid: str) -> Optional[Dict[str, Any]]:
         data = self.get(gid, pid)
         if not data or data.get("paused") or not data["items"]:
             return None
         ids = list(data["items"])
-        items = "all" if data.get("item_count") == len(ids) else gc.encode_ranges(ids)
+        item_count = data.get("item_count")
+        if rc.is_int(item_count) and item_count > 0 and item_count == len(ids):
+            items = "all"
+        else:
+            items, truncated = gc.encode_ranges_bounded(
+                ids, max_segments=gc.MAX_RANGE_SEGMENTS, max_chars=MAX_SEED_RANGES_BYTES,
+            )
+            if truncated:
+                rev = data.get("revision")
+                self.log.warning(
+                    f"[RapidUpload] 群 {gid} 帖子 {pid} r{rev} 的部分保种区间超过协议帧限制，"
+                    "已降级仅上报能容纳的真实持有区间（本地完整保种映射已保留）"
+                )
+                self._safe_alert(
+                    gid, "seed_ranges_truncated",
+                    f"资源 {pid} 部分保种碎片过多（超 5000 段或 60 KiB 帧上限），已仅声明部分持有区间",
+                    dedup_key=f"seed_trunc:{pid}:{rev}", post_id=pid,
+                )
         return {"post_id": pid, "revision": data["revision"], "items": items}
+
+    def _safe_entry(self, gid: str, pid: str) -> Optional[Dict[str, Any]]:
+        """逐帖隔离读取、编码、告警异常：单帖损坏或无法编码时记告警并回退为注销，绝不连累同批其他帖子。"""
+        try:
+            return self.entry(gid, pid)
+        except Exception as exc:  # noqa: BLE001
+            self.log.warning(f"[RapidUpload] 群 {gid} 帖子 {pid} 保种声明编码失败，已跳过注册: {exc}")
+            self._safe_alert(
+                gid, "seed_register_failed",
+                f"资源 {pid} 保种声明编码失败，已暂不对外注册：{exc}",
+                dedup_key=f"seed_err:{pid}", post_id=pid,
+            )
+            return None
 
     async def flush(self) -> None:
         """写盘 + 把攒下的注册变化按 Relay 合并成尽量少的 group_register / group_unregister 帧。"""
@@ -210,32 +258,101 @@ class SeedManager:
                 self.flush_files()
             except Exception as exc:  # noqa: BLE001
                 self.log.warning(f"[RapidUpload] 保存保种映射失败（稍后重试）: {exc}")
-            pending, self._to_register = self._to_register, set()
+            # P1-4：先回收所有活跃群所在 Relay 上因异步补发失败残留的 _last_unsent_posts，避免空批次时漏重试
+            pop_unsent = getattr(self.svc.hub, "pop_unsent_group_posts", None)
+            if callable(pop_unsent):
+                seen_relays = {
+                    rec["relay"] for rec in self.svc.groups.values()
+                    if isinstance(rec, dict) and rec.get("status") == "active" and isinstance(rec.get("relay"), str)
+                }
+                for relay in seen_relays:
+                    unsent = pop_unsent(relay)
+                    if unsent:
+                        self._to_register.update(unsent)
+            pending = sorted(self._to_register)
+            self._to_register = set()
             register: Dict[str, Dict[str, List[Dict[str, Any]]]] = {}
             release: Dict[Tuple[str, str], List[str]] = {}
-            for gid, pid in sorted(pending):
-                rec = self.svc.groups.get(gid)
-                if rec is None or rec.get("status") != "active":
-                    continue
-                entry = self.entry(gid, pid)
-                if entry is None:
-                    release.setdefault((rec["relay"], gid), []).append(pid)
-                else:
-                    register.setdefault(rec["relay"], {}).setdefault(gid, []).append(entry)
-            for (relay, gid), pids in release.items():
-                await self.svc.hub.group_unregister(relay, gid, pids)
-            for relay, groups in register.items():
-                await self.svc.hub.group_register(relay, list(groups.items()))
+            pending_by_release: Dict[Tuple[str, str], List[Key]] = {}
+            pending_by_relay: Dict[str, List[Key]] = {}
+            for idx, (gid, pid) in enumerate(pending):
+                try:
+                    rec = self.svc.groups.get(gid)
+                    if rec is None or rec.get("status") != "active":
+                        continue
+                    entry = self._safe_entry(gid, pid)
+                    if entry is None:
+                        rkey = (rec["relay"], gid)
+                        release.setdefault(rkey, []).append(pid)
+                        pending_by_release.setdefault(rkey, []).append((gid, pid))
+                    else:
+                        register.setdefault(rec["relay"], {}).setdefault(gid, []).append(entry)
+                        pending_by_relay.setdefault(rec["relay"], []).append((gid, pid))
+                except Exception as exc:  # noqa: BLE001 - 意外异常时保留剩余未处理项，绝不静默丢失
+                    self._to_register.update(pending[idx:])
+                    self.log.warning(f"[RapidUpload] 处理保种待注册项 ({gid}, {pid}) 异常: {exc}")
+                    break
+            unhandled_release = list(release.items())
+            for r_idx, ((relay, gid), pids) in enumerate(unhandled_release):
+                try:
+                    ok = await self.svc.hub.group_unregister(relay, gid, pids)
+                except BaseException:
+                    for rem_key, _ in unhandled_release[r_idx:]:
+                        self._to_register.update(pending_by_release.get(rem_key, ()))
+                    for keys in pending_by_relay.values():
+                        self._to_register.update(keys)
+                    raise
+                if ok is False:
+                    self._to_register.update(pending_by_release.get((relay, gid), ()))
+            unhandled_reg = list(register.items())
+            pop_unsent = getattr(self.svc.hub, "pop_unsent_group_posts", None)
+            for g_idx, (relay, groups) in enumerate(unhandled_reg):
+                try:
+                    await self.svc.hub.group_register(relay, list(groups.items()))
+                except BaseException:
+                    if callable(pop_unsent):
+                        pop_unsent(relay)
+                    for rem_relay, _ in unhandled_reg[g_idx:]:
+                        self._to_register.update(pending_by_relay.get(rem_relay, ()))
+                    raise
+                if callable(pop_unsent):
+                    unsent = pop_unsent(relay)
+                    if unsent:
+                        self._to_register.update(unsent)
 
     async def register_groups(self, relay: str, gids: List[str]) -> None:
-        """group_auth 被接受后：一次性注册这些群里本机的全部保种帖子（按字节自动分块）。"""
+        """group_auth 被接受后：一次性注册这些群里本机的全部保种帖子（逐帖隔离异常，按字节自动分块）。"""
         entries = []
         for gid in gids:
-            posts = [e for e in (self.entry(gid, pid) for pid in self.posts(gid)) if e is not None]
+            pids_set: Set[str] = {pid for (g, pid), data in self._cache.items() if g == gid and data}
+            try:
+                pids_set.update(self.svc.gstore.list_post_files(gid, "seeding"))
+            except Exception as exc:  # noqa: BLE001
+                self.log.warning(f"[RapidUpload] 枚举群 {gid} 保种映射失败，已跳过磁盘加载: {exc}")
+            posts = []
+            for pid in sorted(pids_set):
+                entry = self._safe_entry(gid, pid)
+                if entry is not None:
+                    posts.append(entry)
             if posts:
                 entries.append((gid, posts))
         if entries:
-            await self.svc.hub.group_register(relay, entries)
+            pop_unsent = getattr(self.svc.hub, "pop_unsent_group_posts", None)
+            try:
+                await self.svc.hub.group_register(relay, entries)
+            except BaseException:
+                if callable(pop_unsent):
+                    pop_unsent(relay)
+                for gid, posts in entries:
+                    for post in posts:
+                        pid = post.get("post_id")
+                        if isinstance(pid, str):
+                            self._to_register.add((gid, pid))
+                raise
+            if callable(pop_unsent):
+                unsent = pop_unsent(relay)
+                if unsent:
+                    self._to_register.update(unsent)
 
     def on_register_ack(self, msg: Dict[str, Any]) -> List[Key]:
         """处理 group_register_ack：帖子已删 → 删除映射；revision 过期 → 返回待校对的帖子。

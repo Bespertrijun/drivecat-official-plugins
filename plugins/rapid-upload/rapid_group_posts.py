@@ -98,9 +98,11 @@ def _tags(tags: Optional[Iterable[str]]) -> List[str]:
 
 def _default_title(files: List[Dict[str, Any]], empty_dirs: List[str]) -> str:
     top: List[str] = []
+    seen = set()
     for path in [f["path"] for f in files] + list(empty_dirs):
-        head = path.split("/")[0]
-        if head not in top:
+        head = path.split("/", 1)[0]
+        if head not in seen:
+            seen.add(head)
             top.append(head)
     title = "、".join(top[:3]) + (f" 等 {len(top)} 项" if len(top) > 3 else "")
     return title[:MAX_TITLE] or "未命名资源"

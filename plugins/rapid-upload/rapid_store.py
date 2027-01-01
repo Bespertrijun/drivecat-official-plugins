@@ -141,6 +141,35 @@ class JsonStore:
         except FileNotFoundError:
             pass
 
+    def append_bytes(self, rel: str, data: bytes) -> None:
+        if not data:
+            return
+        path = self._path(rel)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with open(path, "ab") as fh:
+            fh.write(data)
+            fh.flush()
+            os.fsync(fh.fileno())
+
+    def read_bytes(self, rel: str) -> Optional[bytes]:
+        path = self._path(rel)
+        if not path.is_file():
+            return None
+        try:
+            return path.read_bytes()
+        except FileNotFoundError:
+            return None
+
+    def read_head(self, rel: str, max_bytes: int = 128) -> Optional[bytes]:
+        path = self._path(rel)
+        if not path.is_file():
+            return None
+        try:
+            with open(path, "rb") as fh:
+                return fh.read(max_bytes)
+        except FileNotFoundError:
+            return None
+
     # ── 设置 ──
 
     def load_settings(self) -> Dict[str, Any]:

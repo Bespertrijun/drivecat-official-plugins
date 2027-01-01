@@ -105,7 +105,12 @@ class FollowNotifier:
         gid, pid = source.get("group_id"), source.get("post_id")
         if not isinstance(gid, str) or not isinstance(pid, str):
             return False
-        entry = self.svc.gstore.load_saved().get(f"{gid}:{pid}")
+        loader = getattr(self.svc.gstore, "load_saved_entry", None)
+        entry = (
+            loader(gid, pid, include_sha1s=False)
+            if callable(loader)
+            else self.svc.gstore.load_saved().get(f"{gid}:{pid}")
+        )
         return isinstance(entry, dict) and entry.get("follow_task_id") == task.get("id")
 
     def build_message(self, task: Dict[str, Any], items: List[Dict[str, Any]]) -> Optional[str]:

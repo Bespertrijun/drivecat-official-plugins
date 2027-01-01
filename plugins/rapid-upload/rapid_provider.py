@@ -98,37 +98,48 @@ def _dumps(payload: Dict[str, Any]) -> str:
     return json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
 
 
+def _utf8_len(payload: Dict[str, Any]) -> int:
+    return len(_dumps(payload).encode("utf-8"))
+
+
 def chunk_group_register(entries: List[Tuple[str, List[Dict[str, Any]]]],
                          max_bytes: int = GROUP_FRAME_BYTES) -> List[Dict[str, Any]]:
-    """把 [(group_id, [post 声明…])] 切成若干 group_register 帧：每帧 JSON < max_bytes、≤ 50 群、≤ 2000 帖。
-    单个帖子的声明本身就超长时（区间编码极碎）整帧只放它一个——Relay 的帧上限是 64 KiB。"""
+    """把 [(group_id, [post 声明…])] 切成若干 group_register 帧：每帧 UTF-8 JSON ≤ max_bytes、≤ 50 群、≤ 2000 帖。
+    单帖自身序列化已超过 max_bytes 时跳过该帖，绝不发送会触发 Relay 64 KiB 断连的超限帧。"""
+    base_bytes = _utf8_len({"type": "group_register", "groups": []})
     frames: List[Dict[str, Any]] = []
     groups: List[Dict[str, Any]] = []
-    size = len(_dumps({"type": "group_register", "groups": []}))
+    size = base_bytes
     posts_in_frame = 0
 
     def flush() -> None:
         nonlocal groups, size, posts_in_frame
         if groups:
             frames.append({"type": "group_register", "groups": groups})
-        groups, size, posts_in_frame = [], len(_dumps({"type": "group_register", "groups": []})), 0
+        groups, size, posts_in_frame = [], base_bytes, 0
 
     for group_id, posts in entries:
         current: Optional[Dict[str, Any]] = None
+        empty_group_bytes = _utf8_len({"group_id": group_id, "posts": []})
         for post in posts:
-            post_bytes = len(_dumps(post)) + 1
-            group_bytes = len(_dumps({"group_id": group_id, "posts": []})) + 1 if current is None else 0
-            if groups and (size + post_bytes + group_bytes > max_bytes or posts_in_frame >= GROUP_POSTS_PER_FRAME
+            post_bytes = _utf8_len(post)
+            # 单帖独占一帧也超过 max_bytes：丢弃该超长帖，避免整条 WS 连接被 Relay 断开
+            if base_bytes + empty_group_bytes + post_bytes > max_bytes:
+                continue
+            post_delta = post_bytes + (1 if current and current["posts"] else 0)
+            group_delta = (empty_group_bytes + (1 if groups else 0)) if current is None else 0
+            if groups and (size + post_delta + group_delta > max_bytes or posts_in_frame >= GROUP_POSTS_PER_FRAME
                            or (current is None and len(groups) >= GROUP_AUTH_CHUNK)):
                 flush()
                 current = None
-                group_bytes = len(_dumps({"group_id": group_id, "posts": []})) + 1
+                post_delta = post_bytes
+                group_delta = empty_group_bytes
             if current is None:
                 current = {"group_id": group_id, "posts": []}
                 groups.append(current)
-                size += group_bytes
+                size += group_delta
             current["posts"].append(post)
-            size += post_bytes
+            size += post_delta
             posts_in_frame += 1
     flush()
     return frames
@@ -195,6 +206,9 @@ class RelayConnection:
         # 2.5 ⑩：同一 (gid, pid) 同时只允许一条在途 group_register；在途期间到来的最新声明暂存于此，
         # 收到该 (gid, pid) 的 ACK 后再补发，避免旧 ACK 被错误归属到新 revision
         self._queued_group_posts: Dict[Tuple[str, str], Dict[str, Any]] = {}
+        # P1-R5：记录因 WS 发送失败或取消而未能发出的 (gid, pid)，供 SeedManager 回填 _to_register 重试
+        self._last_unsent_posts: Set[Tuple[str, str]] = set()
+        self._last_sent_frames: int = 0
         self.last_error = ""
         self.connected_since: Optional[float] = None
         self.reconnects = 0
@@ -235,6 +249,7 @@ class RelayConnection:
             self._pending_group_posts.clear()
             self._reserved_group_posts.clear()         # 2.5 ⑩：整批预占同步作废
             self._queued_group_posts.clear()          # 2.5 ⑩：积压的待补发注册声明同步作废
+            self._last_unsent_posts.clear()
 
     async def _run(self) -> None:
         attempt = 0
@@ -258,6 +273,7 @@ class RelayConnection:
                 self._pending_group_posts.clear()
                 self._reserved_group_posts.clear()         # 2.5 ⑩：整批预占同步作废
                 self._queued_group_posts.clear()      # 2.5 ⑩：断线即作废积压的待补发注册声明
+                self._last_unsent_posts.clear()
                 self._ws = None
             if self._stopping:
                 return
@@ -529,7 +545,8 @@ class RelayConnection:
                 self._pending_group_auth.difference_update(ids)   # 没发出去：不接受针对这些群的回执
 
     async def group_register(self, entries: List[Tuple[str, List[Dict[str, Any]]]]) -> int:
-        """发 group_register；entries 为 [(group_id, [{post_id, revision, items}…])]。返回帧数。
+        """发 group_register；entries 为 [(group_id, [{post_id, revision, items}…])]。
+        返回已处理完的帧数（已发出或发送前已被取消跳过；发送失败中止时不含未发帧）；实际发出的 WS 帧数记于 _last_sent_frames。
 
         2.5 ⑩：「待确认检查 → 预登记 → 入队 → 多帧发送」整体在 _group_reg_lock 内串行，并发调用不会在
         某一帧 await 期间插入并覆盖本批其他帧的待确认登记。"""
@@ -567,6 +584,8 @@ class RelayConnection:
             self._reserved_group_posts.update(keys)
             batch.append(keys)
         done = 0                                       # 已处理完（已发出或整帧被取消）的帧数
+        sent_frames = 0                                # P1-4：实际通过 WS 发出的帧数（不含整帧已取消跳过的帧）
+        self._last_sent_frames = 0
         current: Dict[Tuple[str, str], int] = {}       # 当前帧已转入待确认、但尚未确认发出的条目
         try:
             for index, frame in enumerate(frames):
@@ -575,9 +594,11 @@ class RelayConnection:
                 if not any(self._reserved_group_posts.get(k) == r for k, r in keys.items()):
                     done = index + 1                   # 本帧条目已全部被取消：不取令牌、不发送
                     continue
+                prepared_payload = [False]
 
                 def prepare(frame: Dict[str, Any] = frame, keys: Dict[Tuple[str, str], int] = keys,
-                            current: Dict[Tuple[str, str], int] = current) -> Optional[Dict[str, Any]]:
+                            current: Dict[Tuple[str, str], int] = current,
+                            prepared_payload: List[bool] = prepared_payload) -> Optional[Dict[str, Any]]:
                     # 2.5 ⑩：由 send() 在取得令牌、持有发送锁并确认 ws 未关闭之后、紧贴 ws.send_str 前同步调用
                     # （转入待确认与实际发送之间零 await）。等待令牌桶 / 发送锁期间本帧仍只是预占，不接受 ACK；
                     # 这里再次剔除期间被 group_unregister / clear_group_pending 取消的条目，剔除后为空则跳过不发
@@ -587,6 +608,7 @@ class RelayConnection:
                             current[key] = revision
                     if not current:
                         return None
+                    prepared_payload[0] = True
                     self._pending_group_posts.update(current)
                     if len(current) == len(keys):
                         return frame
@@ -597,28 +619,33 @@ class RelayConnection:
 
                 if not await self._group_send(frame, prepare=prepare):
                     break                              # 连接不可用 / send_str 失败：由 finally 撤回本帧与剩余帧
+                if prepared_payload[0]:
+                    sent_frames += 1
                 current = {}
                 done = index + 1
         finally:
             # 发送失败 / 被取消：只撤回当前失败帧的待确认登记，以及本批剩余未发帧的预占（仅撤回仍是本批 revision
-            # 的条目），不接受针对它们的回执；积压的补发声明一并作废（重连认证后由保种模块重新注册）。已发出的帧保留待确认
+            # 的条目），不接受针对它们的回执；积压的补发声明一并作废，并记录未发出的 (gid, pid) 供保种队列重试
             for key, revision in current.items():
                 if self._pending_group_posts.get(key) == revision:
                     del self._pending_group_posts[key]
                     self._queued_group_posts.pop(key, None)
+                    self._last_unsent_posts.add(key)
             for keys in batch[done:]:
                 for key, revision in keys.items():
                     if self._reserved_group_posts.get(key) == revision:
                         del self._reserved_group_posts[key]
                         self._queued_group_posts.pop(key, None)
-        return len(frames)
+                        self._last_unsent_posts.add(key)
+            self._last_sent_frames = sent_frames
+        return done
 
     async def _flush_queued_group_posts(self, keys: Optional[List[Tuple[str, str]]] = None) -> None:
-        """2.5 ⑩：某 (gid, pid) 的在途注册已回执后，补发期间积压的最新声明（keys 为 None 时检查全部积压）。
+        """2.5 ⑩ / P1-4：某 (gid, pid) 的在途注册已回执后，补发期间积压的最新声明（keys 为 None 时检查全部积压）。
 
         全程持有 _group_reg_lock，并在锁内重新核对：只有该 (gid, pid) 不在 _pending_group_posts、仍在
         _queued_group_posts 中、连接仍在线且群仍在 group_accepted 时才取出并发送；若补发前已有更新的直接
-        注册取得发送资格，旧积压声明已被其淘汰，这里不会再重发。连接 / 群认证失效时丢弃积压声明。"""
+        注册取得发送资格，旧积压声明已被其淘汰，这里不会再重发。补发失败或取消时自动回填到保种队列重试。"""
         async with self._group_reg_lock:
             by_gid: Dict[str, List[Dict[str, Any]]] = {}
             for key in list(self._queued_group_posts if keys is None else keys):
@@ -630,7 +657,16 @@ class RelayConnection:
                     continue
                 by_gid.setdefault(key[0], []).append(self._queued_group_posts.pop(key))
             if by_gid:
-                await self._group_register_locked(list(by_gid.items()))
+                try:
+                    await self._group_register_locked(list(by_gid.items()))
+                finally:
+                    if self._last_unsent_posts and self._groups is not None:
+                        seed = getattr(self._groups, "seed", None)
+                        mark = getattr(seed, "mark_register", None) if seed is not None else None
+                        if callable(mark):
+                            for gid, pid in list(self._last_unsent_posts):
+                                mark(gid, pid)
+                            self._last_unsent_posts.clear()
 
     def clear_group_pending(self, group_id: str) -> None:
         """2.5：身份变化 / 隔离时立即清除该群在本连接上的认证与待确认注册，即使当前未连上也生效。"""
@@ -643,20 +679,22 @@ class RelayConnection:
         for key in [k for k in self._queued_group_posts if k[0] == group_id]:
             self._queued_group_posts.pop(key, None)       # 2.5 ⑩：积压的待补发声明同步作废
 
-    async def group_unregister(self, group_id: str, post_ids: Optional[List[str]] = None) -> None:
-        """post_ids 为 None：释放整个群并取消该群的认证；否则只释放这些帖子。"""
+    async def group_unregister(self, group_id: str, post_ids: Optional[List[str]] = None) -> bool:
+        """post_ids 为 None：释放整个群并取消该群的认证；否则只释放这些帖子。返回是否全部发送成功。"""
         if post_ids is None:
             self.clear_group_pending(group_id)
-            await self._group_send({"type": "group_unregister", "groups": [{"group_id": group_id}]})
-            return
+            return await self._group_send({"type": "group_unregister", "groups": [{"group_id": group_id}]})
         ids = list(post_ids)
         for pid in ids:
             self._pending_group_posts.pop((group_id, pid), None)   # 2.5：只作废这些帖子的待确认注册
             self._reserved_group_posts.pop((group_id, pid), None)  # 2.5 ⑩：预占未发的同步取消
             self._queued_group_posts.pop((group_id, pid), None)    # 2.5 ⑩：积压的待补发声明同步作废
+        ok = True
         for i in range(0, len(ids), REGISTER_CHUNK * 5):
-            await self._group_send({"type": "group_unregister",
-                                    "groups": [{"group_id": group_id, "post_ids": ids[i:i + REGISTER_CHUNK * 5]}]})
+            if not await self._group_send({"type": "group_unregister",
+                                           "groups": [{"group_id": group_id, "post_ids": ids[i:i + REGISTER_CHUNK * 5]}]}):
+                ok = False
+        return ok
 
     def status(self) -> Dict[str, Any]:
         return {
@@ -770,19 +808,29 @@ class ProviderHub:
         entries = [(gid, posts) for gid, posts in entries if gid in conn.group_accepted]
         return await conn.group_register(entries)
 
+    def pop_unsent_group_posts(self, relay: str) -> Set[Tuple[str, str]]:
+        """P1-R5：取出并清空指定 Relay 上因发送失败/取消而未发出的保种声明键集合。"""
+        conn = self.connections.get(relay)
+        if conn is None or not conn._last_unsent_posts:
+            return set()
+        unsent = set(conn._last_unsent_posts)
+        conn._last_unsent_posts.clear()
+        return unsent
+
     def clear_group_pending(self, relay: str, group_id: str) -> None:
         """2.5：清掉指定 Relay 连接上该群的待确认登记（不论当前是否 connected）。"""
         conn = self.connections.get(relay)
         if conn is not None:
             conn.clear_group_pending(group_id)
 
-    async def group_unregister(self, relay: str, group_id: str, post_ids: Optional[List[str]] = None) -> None:
+    async def group_unregister(self, relay: str, group_id: str, post_ids: Optional[List[str]] = None) -> bool:
         conn = self.connections.get(relay)
         if conn is not None:
             if post_ids is None:
                 conn.clear_group_pending(group_id)
             if conn.connected:
-                await conn.group_unregister(group_id, post_ids)
+                return await conn.group_unregister(group_id, post_ids)
+        return True
 
     def group_online(self, relay: str, group_id: str) -> bool:
         conn = self.connection(relay)

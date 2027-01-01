@@ -446,6 +446,22 @@ async function open (page) {
     out.after = { ids: t.selectedIds(), dirs: t.selectedEmptyDirs(), size: t.selectedSize(),
       checked: box.querySelector('input[data-dir="__proto__"]').checked,
       file: box.querySelector('input[data-id="__proto__"]').checked }
+    // P2：键盘 Enter / Space 折叠展开目录并恢复焦点
+    const dirRow = box.querySelector('.dir-node[data-toggle="__proto__"]')
+    out.a11y = {
+      role: dirRow.getAttribute('role'),
+      tabIndex: dirRow.getAttribute('tabindex'),
+      expandedBefore: dirRow.getAttribute('aria-expanded'),
+    }
+    dirRow.focus()
+    dirRow.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }))
+    const afterEnter = box.querySelector('.dir-node[data-toggle="__proto__"]')
+    out.a11y.expandedAfterEnter = afterEnter.getAttribute('aria-expanded')
+    out.a11y.focusedAfterEnter = document.activeElement === afterEnter
+    afterEnter.dispatchEvent(new KeyboardEvent('keydown', { key: ' ', bubbles: true, cancelable: true }))
+    const afterSpace = box.querySelector('.dir-node[data-toggle="__proto__"]')
+    out.a11y.expandedAfterSpace = afterSpace.getAttribute('aria-expanded')
+    out.a11y.focusedAfterSpace = document.activeElement === afterSpace
     box.remove()
     return out
   })()`)
@@ -454,6 +470,11 @@ async function open (page) {
     dirBoxes: 5, fileBoxes: 3,
     names: ['__proto__', 'constructor', 'a.mkv', 'empty', 'toString', 'x', 'hasOwnProperty', 'constructor'],
     after: { ids: ['constructor', 'valueOf'], dirs: ['toString/x'], size: 6, checked: false, file: false },
+    a11y: {
+      role: 'button', tabIndex: '0', expandedBefore: 'true',
+      expandedAfterEnter: 'false', focusedAfterEnter: true,
+      expandedAfterSpace: 'true', focusedAfterSpace: true,
+    },
   })
 
   await click('.tab[data-tab=settings]')
@@ -541,32 +562,32 @@ async function open (page) {
   assert(lastCall('GET', '/groups/gA1/posts/p1'))
   const treeLayout = await evaluate(`(() => {
     const tree = document.querySelector('#gd-tree')
-    const sum = tree.querySelector('summary.node')
-    const sumStyle = getComputedStyle(sum)
-    const nameRect = sum.querySelector('.name').getBoundingClientRect()
-    const size = sum.querySelector('.size')
+    const dirNode = tree.querySelector('.node.dir-node')
+    const dirStyle = getComputedStyle(dirNode)
+    const nameRect = dirNode.querySelector('.name').getBoundingClientRect()
+    const size = dirNode.querySelector('.size')
     const sizeRect = size.getBoundingClientRect()
     const sizeStyle = getComputedStyle(size)
-    const childrenStyle = getComputedStyle(tree.querySelector('.children'))
+    const childNodes = [...tree.querySelectorAll('.node')].filter((n) => parseFloat(getComputedStyle(n).paddingLeft) >= 18)
     const allLabelStyle = getComputedStyle(document.querySelector('#gd-all').parentElement)
     return {
       hasTree: tree.classList.contains('tree'),
-      display: sumStyle.display,
-      listStyleType: sumStyle.listStyleType,
-      gap: parseFloat(sumStyle.columnGap),
+      display: dirStyle.display,
+      gap: parseFloat(dirStyle.columnGap),
       nameSizeGap: sizeRect.left - nameRect.right,
       sizeWhiteSpace: sizeStyle.whiteSpace,
-      childrenIndent: parseFloat(childrenStyle.paddingLeft),
+      rowHeight: Math.round(dirNode.getBoundingClientRect().height),
+      indentedCount: childNodes.length,
       allLabelMarginTop: allLabelStyle.marginTop,
     }
   })()`)
   assert.equal(treeLayout.hasTree, true)
   assert.equal(treeLayout.display, 'flex')
-  assert.equal(treeLayout.listStyleType, 'none')
-  assert(treeLayout.gap >= 6, 'expected summary.node columnGap >= 6, got ' + treeLayout.gap)
+  assert(treeLayout.gap >= 6, 'expected .node.dir columnGap >= 6, got ' + treeLayout.gap)
   assert(treeLayout.nameSizeGap >= 6, 'expected gap between .name and .size >= 6, got ' + treeLayout.nameSizeGap)
   assert.equal(treeLayout.sizeWhiteSpace, 'nowrap')
-  assert(treeLayout.childrenIndent >= 18, 'expected .children paddingLeft >= 18, got ' + treeLayout.childrenIndent)
+  assert.equal(treeLayout.rowHeight, 28, 'expected fixed virtual row height 28px, got ' + treeLayout.rowHeight)
+  assert(treeLayout.indentedCount >= 3, 'expected nested rows indented >= 18px, got ' + treeLayout.indentedCount)
   assert.equal(treeLayout.allLabelMarginTop, '0px')
   assert.match(await text('#gd-count'), /已选 3 \/ 3/)
   await evaluate(`document.querySelector('#g-dlg input[data-id="2"]').click()`)
@@ -856,7 +877,7 @@ async function open (page) {
   assert.match(await text('[data-post="p1"] .g-save'), /本群默认目录：备用115 \/影视\/电影/)
   assert.equal(await evaluate(`!document.querySelector('[data-post="p1"] .g-save-follow')`), true)
   await click('[data-post="p2"] [data-p=save]')
-  await until(`document.querySelector('[data-post="p2"] [data-p=save-default]')`, 'series save panel')
+  await until(`(() => { const b = document.querySelector('[data-post="p2"] [data-p=save-default]'); return !!b && !b.disabled })()`, 'series save panel')
   assert.equal(await evaluate(`!!document.querySelector('[data-post="p2"] .g-save-follow')?.checked`), true)
   await click('[data-post="p2"] [data-p=save-default]')
   await waitFor(() => !!lastCall('POST', '/groups/gA1/posts/p2/save'), 'series default save with auto follow')
@@ -1379,6 +1400,95 @@ async function open (page) {
   assert.match(await text('#task'), /已完成/)
   await click('#close')
   await until(`window.__msgs.some(m => m.type === 'plugin.close')`, 'import close')
+
+  // ── 20,000 条大清单 TreeSelect 虚拟滚动验证（等动画帧后校验滚动切片真实文本 + 末行可达） ──
+  const vtreeStats = await evaluate(`(async () => {
+    const raf = () => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))
+    const box = document.createElement('div')
+    box.style.height = '320px'
+    box.style.overflow = 'auto'
+    document.body.appendChild(box)
+    const items = []
+    for (let i = 0; i < 20000; i++) {
+      const dir = 'Dir' + String(i % 20).padStart(2, '0')
+      items.push({ id: String(i + 1), path: dir + '/file_' + i + '.mkv', size: 1000 })
+    }
+    const t0 = performance.now()
+    let changes = 0
+    const ts = window.RU.TreeSelect(box, items, ['EmptyA'], () => { changes++ })
+    const buildMs = performance.now() - t0
+    const mountedInitial = box.querySelectorAll('.node').length
+    const firstRowInitial = box.querySelector('.node') ? box.querySelector('.node').textContent : ''
+    const countAll = ts.selectedFileCount()
+    const emptyAll = ts.selectedEmptyCount()
+    const sizeAll = ts.selectedSize()
+    // 取消勾选第一个目录 Dir00（含 1000 个文件）
+    const firstDirCb = box.querySelector('input[data-dir="Dir00"]')
+    firstDirCb.click()
+    const countAfterUncheck = ts.selectedFileCount()
+    const sizeAfterUncheck = ts.selectedSize()
+    // 滚动到中部并等两帧 rAF，验证虚拟切片真正渲染了对应中部行且 DOM 仍受控
+    box.scrollTop = 28 * 5000
+    box.dispatchEvent(new Event('scroll'))
+    await raf()
+    const mountedAfterScroll = box.querySelectorAll('.node').length
+    const firstRowMid = box.querySelector('.node') ? box.querySelector('.node').textContent : ''
+    // 滚动到末尾并等两帧 rAF，验证末行（EmptyA 或最后目录文件）正确挂载
+    box.scrollTop = box.scrollHeight
+    box.dispatchEvent(new Event('scroll'))
+    await raf()
+    const nodesEnd = Array.from(box.querySelectorAll('.node')).map(n => n.textContent)
+    const mountedEnd = nodesEnd.length
+    const endHasEmptyOrTail = nodesEnd.some(t => t.includes('EmptyA') || t.includes('file_199'))
+    ts.destroy()
+    const mountedAfterDestroy = box.querySelectorAll('.node').length
+    box.remove()
+    return {
+      buildMs, mountedInitial, mountedAfterScroll, mountedEnd, mountedAfterDestroy,
+      firstRowInitial, firstRowMid, endHasEmptyOrTail,
+      countAll, emptyAll, sizeAll, countAfterUncheck, sizeAfterUncheck, changes,
+    }
+  })()`)
+  assert(vtreeStats.mountedInitial > 0 && vtreeStats.mountedInitial < 100, 'expected virtualized DOM < 100, got ' + vtreeStats.mountedInitial)
+  assert(vtreeStats.mountedAfterScroll > 0 && vtreeStats.mountedAfterScroll < 100, 'expected scrolled virtualized DOM < 100, got ' + vtreeStats.mountedAfterScroll)
+  assert(vtreeStats.mountedEnd > 0 && vtreeStats.mountedEnd < 100, 'expected tail virtualized DOM < 100, got ' + vtreeStats.mountedEnd)
+  assert.notEqual(vtreeStats.firstRowMid, vtreeStats.firstRowInitial, 'expected scrolled slice content to advance')
+  assert.equal(vtreeStats.endHasEmptyOrTail, true, 'expected tail row rendered after scrolling to bottom')
+  assert.equal(vtreeStats.mountedAfterDestroy, 0)
+  assert.equal(vtreeStats.countAll, 20000)
+  assert.equal(vtreeStats.emptyAll, 1)
+  assert.equal(vtreeStats.sizeAll, 20000000)
+  assert.equal(vtreeStats.countAfterUncheck, 19000)
+  assert.equal(vtreeStats.sizeAfterUncheck, 19000000)
+  assert(vtreeStats.changes >= 1)
+
+  // ── P1-8：ReceiveForm 旧预览响应晚到不覆盖新输入 ──
+  const releaseStalePreview = hold('POST', '/receive/preview')
+  const raceBefore = await evaluate(`(() => {
+    const host = document.createElement('div')
+    host.id = 'rf-race-host'
+    document.body.appendChild(host)
+    const form = window.RU.ReceiveForm(host)
+    const ta = host.querySelector('.rf-text')
+    const pwd = host.querySelector('.rf-pwd')
+    pwd.value = 'pw'
+    ta.value = 'dc115://aB3k9Xm2Qp7Z#AAECAwQFBgcICQoLDA0ODw'
+    form.parse()
+    // 请求在途时用户修改输入
+    ta.value = '115://b.mkv|20|' + 'b'.repeat(40)
+    ta.dispatchEvent(new Event('input'))
+    return { parseBtnUnlocked: !host.querySelector('.rf-parse').disabled }
+  })()`)
+  assert.equal(raceBefore.parseBtnUnlocked, true)
+  releaseStalePreview()
+  await new Promise(r => setTimeout(r, 80))
+  const raceAfter = await evaluate(`(() => {
+    const host = document.querySelector('#rf-race-host')
+    const previewHidden = host.querySelector('.rf-preview').classList.contains('hidden')
+    host.remove()
+    return { previewHidden }
+  })()`)
+  assert.equal(raceAfter.previewHidden, true)
 
   assert.equal(await evaluate('window.__xss === undefined'), true)
   assert.deepEqual(errors, [])

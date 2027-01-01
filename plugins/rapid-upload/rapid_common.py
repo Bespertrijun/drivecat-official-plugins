@@ -9,6 +9,7 @@ from rapid_crypto import MAX_EMPTY_DIRS, MAX_ITEMS, path_limit_error, segment_er
 HOST_TOO_OLD = "DriveCat 宿主版本过旧，不支持 115 秒传分享，请先升级 DriveCat"
 EMPTY_CHAIN_MSG = "无法校验源目录路径（网盘返回了空或不完整的路径链），请稍后重试"
 MAX_SCAN_DIRS = 20000
+HOST_FLAT_MAX_ITEMS = 100_000  # 宿主 drive_115_base 平铺硬顶（100 页 × 1000 条）
 POLL_INTERVALS = (0, 3600, 21600, 43200, 86400)
 DEFAULT_POLL_INTERVAL = 21600
 
@@ -670,7 +671,7 @@ async def _scan_selection_flat(
     get_ancestors = optional_host_method(drive, "get_ancestors")
     has_detail = optional_host_method(drive, "list_files_detail") is not None
 
-    flat_cap = max(int(max_files) * 2, 10000)
+    flat_cap = min(max(int(max_files) * 2, 10000), HOST_FLAT_MAX_ITEMS)
     total_raw_cap = flat_cap
     total_raw_seen = 0
 
@@ -999,9 +1000,10 @@ async def _scan_selection_flat(
                 return _FALLBACK_RECURSIVE
             all_dir_rel_to_cid[drel] = dcid
 
-    # 检查单文件是否落在任一已选中目录的子树内（父子重复选）
+    # 检查单文件是否落在任一已选中目录的子树内（父子重复选，O(1) 查找）
+    all_dir_cids: Set[str] = {cid for cmap in dir_segs_by_root.values() for cid in cmap}
     for _, _, fparent in file_roots:
-        if any(fparent in cmap for cmap in dir_segs_by_root.values()):
+        if fparent in all_dir_cids:
             return _FALLBACK_RECURSIVE
 
     # 拼装文件清单并检测文件-文件 / 文件-目录冲突（按原始段列表校验，绝不把非法单级名拆成多层）
@@ -1077,8 +1079,10 @@ async def _scan_selection_flat(
     # P2-4：平铺模式忽略深层纯空子目录，但保留用户显式选中的空根目录（0 额外请求）
     implied_tops = {f["path"].split("/", 1)[0] for f in files}
     explicit_empty_dirs: List[str] = []
+    seen_empty: Set[str] = set()
     for rid, rname, _, _, _ in dir_roots:
-        if rid in dir_segs_by_root and rname not in implied_tops and rname not in explicit_empty_dirs:
+        if rid in dir_segs_by_root and rname not in implied_tops and rname not in seen_empty:
+            seen_empty.add(rname)
             explicit_empty_dirs.append(rname)
     if strict_limits and len(explicit_empty_dirs) > MAX_EMPTY_DIRS:
         raise UserError(

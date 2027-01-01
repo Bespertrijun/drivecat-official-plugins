@@ -114,120 +114,385 @@
     return out
   }
 
-  // ── 预览目录树（带勾选） ──
+  // ── 预览目录树（迭代建树 + O(1) 计数 + 固定行高虚拟滚动） ──
+
+  var TREE_ROW_H = 28
+  var TREE_OVERSCAN = 12
+  var TREE_EXPAND_ALL_MAX = 200
 
   function buildTree(items, emptyDirs) {
-    var root = { name: '', path: '', dirs: dict(), order: [], files: [], ids: [], empties: [], size: 0, empty: false }
+    function makeDir(name, path, parent) {
+      return {
+        name: name, path: path, parent: parent, dirs: dict(), order: [], files: [],
+        empty: false, fileCount: 0, emptyCount: 0, size: 0,
+        selFiles: 0, selEmpties: 0, selSize: 0,
+      }
+    }
+    var root = makeDir('', '', null)
+    var index = dict()
     function dirNode(parts) {
       var node = root
       var path = ''
-      parts.forEach(function (seg) {
+      for (var i = 0; i < parts.length; i++) {
+        var seg = parts[i]
         path = path ? path + '/' + seg : seg
-        if (!node.dirs[seg]) {
-          node.dirs[seg] = { name: seg, path: path, dirs: dict(), order: [], files: [], ids: [], empties: [], size: 0, empty: false }
+        var child = node.dirs[seg]
+        if (!child) {
+          child = makeDir(seg, path, node)
+          node.dirs[seg] = child
           node.order.push(seg)
+          index[path] = child
         }
-        node = node.dirs[seg]
-      })
+        node = child
+      }
       return node
     }
-    items.forEach(function (it) {
+    for (var i = 0; i < items.length; i++) {
+      var it = items[i]
       var parts = it.path.split('/')
       var name = parts.pop()
-      dirNode(parts).files.push({ id: it.id, name: name, size: it.size, path: it.path })
-    })
-    ;(emptyDirs || []).forEach(function (p) { dirNode(p.split('/')).empty = true })
-    var index = dict()
-    ;(function fill(node) {
+      var parent = dirNode(parts)
+      parent.files.push({ id: it.id, name: name, size: it.size, path: it.path, parent: parent })
+    }
+    var eList = emptyDirs || []
+    for (var j = 0; j < eList.length; j++) {
+      dirNode(eList[j].split('/')).empty = true
+    }
+
+    // 迭代先序排序 + 后序汇总，零递归、零 concat 复制
+    var post = []
+    var stack = [root]
+    while (stack.length) {
+      var node = stack.pop()
       node.order.sort()
       node.files.sort(function (a, b) { return a.name < b.name ? -1 : a.name > b.name ? 1 : 0 })
-      node.order.forEach(function (k) {
-        var child = node.dirs[k]
-        fill(child)
-        node.ids = node.ids.concat(child.ids)
-        node.empties = node.empties.concat(child.empties)
-        node.size += child.size
-      })
-      node.files.forEach(function (f) { node.ids.push(f.id); node.size += f.size })
-      if (node.empty) node.empties.push(node.path)
-      if (node.path) index[node.path] = node
-    })(root)
-    return { root: root, index: index }
-  }
+      post.push(node)
+      for (var k = node.order.length - 1; k >= 0; k--) {
+        stack.push(node.dirs[node.order[k]])
+      }
+    }
+    for (var p = post.length - 1; p >= 0; p--) {
+      var cur = post[p]
+      var fc = cur.files.length
+      var ec = cur.empty ? 1 : 0
+      var sz = 0
+      for (var fi = 0; fi < cur.files.length; fi++) sz += cur.files[fi].size
+      for (var di = 0; di < cur.order.length; di++) {
+        var ch = cur.dirs[cur.order[di]]
+        fc += ch.fileCount
+        ec += ch.emptyCount
+        sz += ch.size
+      }
+      cur.fileCount = fc
+      cur.emptyCount = ec
+      cur.size = sz
+    }
 
-  function treeHtml(node, depth) {
-    var html = ''
-    node.order.forEach(function (k) {
-      var d = node.dirs[k]
-      var info = d.ids.length ? d.ids.length + ' 个文件 · ' + fmtSize(d.size) : '空目录'
-      html += '<details' + (depth < 1 ? ' open' : '') + '><summary class="node">' +
-        '<span class="caret">▶</span><input type="checkbox" data-dir="' + esc(d.path) + '">' +
-        '<span>📁</span><span class="name" title="' + esc(d.path) + '">' + esc(d.name) + '</span>' +
-        '<span class="size">' + info + '</span></summary>' +
-        '<div class="children">' + treeHtml(d, depth + 1) + '</div></details>'
-    })
-    node.files.forEach(function (f) {
-      html += '<label class="node"><span class="caret"></span><input type="checkbox" data-id="' + esc(f.id) + '">' +
-        '<span>📄</span><span class="name" title="' + esc(f.path) + '">' + esc(f.name) + '</span>' +
-        '<span class="size">' + fmtSize(f.size) + '</span></label>'
-    })
-    return html
+    // 单遍先序收集规范顺序的 ids / empties 与文件查找表
+    var allIds = []
+    var allEmpties = []
+    var fileById = dict()
+    var walk = [root]
+    while (walk.length) {
+      var cur2 = walk.pop()
+      if (cur2._afterDirs) {
+        var dnode = cur2.node
+        for (var fi2 = 0; fi2 < dnode.files.length; fi2++) {
+          var f = dnode.files[fi2]
+          allIds.push(f.id)
+          fileById[f.id] = f
+        }
+        if (dnode.empty) allEmpties.push(dnode.path)
+        continue
+      }
+      walk.push({ _afterDirs: true, node: cur2 })
+      for (var di2 = cur2.order.length - 1; di2 >= 0; di2--) {
+        walk.push(cur2.dirs[cur2.order[di2]])
+      }
+    }
+    return { root: root, index: index, allIds: allIds, allEmpties: allEmpties, fileById: fileById, post: post }
   }
 
   function TreeSelect(container, items, emptyDirs, onChange) {
+    if (typeof container.__ruTreeDestroy === 'function') container.__ruTreeDestroy()
     var tree = buildTree(items, emptyDirs)
     var sel = dict()
     var selDirs = dict()
-    tree.root.ids.forEach(function (id) { sel[id] = true })
-    tree.root.empties.forEach(function (p) { selDirs[p] = true })
-    container.classList.add('tree')
-    container.innerHTML = treeHtml(tree.root, 0) || '<div class="empty-state">没有文件</div>'
+    var expanded = dict()
+    var expandAll = (tree.allIds.length + tree.allEmpties.length) <= TREE_EXPAND_ALL_MAX
 
-    function sync() {
-      $all('input[data-id]', container).forEach(function (cb) { cb.checked = !!sel[cb.getAttribute('data-id')] })
-      $all('input[data-dir]', container).forEach(function (cb) {
+    // 初始全选（O(N)）
+    for (var i = 0; i < tree.allIds.length; i++) sel[tree.allIds[i]] = true
+    for (var j = 0; j < tree.allEmpties.length; j++) selDirs[tree.allEmpties[j]] = true
+    for (var p = 0; p < tree.post.length; p++) {
+      var dn = tree.post[p]
+      dn.selFiles = dn.fileCount
+      dn.selEmpties = dn.emptyCount
+      dn.selSize = dn.size
+      if (dn.path && (expandAll || dn.parent === tree.root)) expanded[dn.path] = true
+    }
+
+    container.classList.add('tree')
+    container.scrollTop = 0
+
+    var visible = []
+    var lastStart = -1
+    var lastEnd = -1
+    var rafId = 0
+    var destroyed = false
+    var inner = null
+    var rowsEl = null
+
+    if (!tree.root.order.length && !tree.root.files.length) {
+      container.innerHTML = '<div class="empty-state">没有文件</div>'
+    } else {
+      container.innerHTML = '<div class="vtree-inner"><div class="vtree-rows"></div></div>'
+      inner = container.firstChild
+      rowsEl = inner.firstChild
+    }
+
+    function rebuildVisible() {
+      visible = []
+      var stack = [{ node: tree.root, depth: -1 }]
+      while (stack.length) {
+        var cur = stack.pop()
+        var n = cur.node
+        var childDepth = cur.depth + 1
+        // 先压文件再压目录，使弹出顺序为「目录在前、文件在后」
+        for (var fi = n.files.length - 1; fi >= 0; fi--) {
+          stack.push({ isFile: true, file: n.files[fi], depth: childDepth })
+        }
+        for (var di = n.order.length - 1; di >= 0; di--) {
+          stack.push({ isDir: true, node: n.dirs[n.order[di]], depth: childDepth })
+        }
+        while (stack.length && (stack[stack.length - 1].isFile || stack[stack.length - 1].isDir)) {
+          var item = stack.pop()
+          if (item.isFile) {
+            visible.push(item)
+          } else {
+            var d = item.node
+            var hasChildren = d.order.length > 0 || d.files.length > 0
+            visible.push({ isDir: true, node: d, depth: item.depth, hasChildren: hasChildren })
+            if (hasChildren && expanded[d.path]) {
+              stack.push({ node: d, depth: item.depth })
+              break
+            }
+          }
+        }
+      }
+      if (inner) {
+        var totalH = visible.length * TREE_ROW_H
+        inner.style.height = totalH + 'px'
+        var maxTop = Math.max(0, totalH - (container.clientHeight || 340))
+        if (container.scrollTop > maxTop) container.scrollTop = maxTop
+      }
+    }
+
+    function rowHtml(row) {
+      var pad = 6 + row.depth * 18
+      if (row.isDir) {
+        var d = row.node
+        var info = d.fileCount ? d.fileCount + ' 个文件 · ' + fmtSize(d.size) : '空目录'
+        var isOpen = row.hasChildren && !!expanded[d.path]
+        var a11y = row.hasChildren ? ' role="button" tabindex="0" aria-expanded="' + (isOpen ? 'true' : 'false') + '"' : ''
+        return '<div class="node dir-node' + (isOpen ? ' open' : '') + '" data-toggle="' + esc(d.path) + '"' + a11y + ' style="padding-left:' + pad + 'px">' +
+          '<span class="caret">' + (row.hasChildren ? '▶' : '') + '</span>' +
+          '<input type="checkbox" data-dir="' + esc(d.path) + '">' +
+          '<span>📁</span><span class="name" title="' + esc(d.path) + '">' + esc(d.name) + '</span>' +
+          '<span class="size">' + info + '</span></div>'
+      }
+      var f = row.file
+      return '<label class="node" style="padding-left:' + pad + 'px">' +
+        '<span class="caret"></span>' +
+        '<input type="checkbox" data-id="' + esc(f.id) + '">' +
+        '<span>📄</span><span class="name" title="' + esc(f.path) + '">' + esc(f.name) + '</span>' +
+        '<span class="size">' + fmtSize(f.size) + '</span></label>'
+    }
+
+    function syncMountedChecks() {
+      if (!rowsEl) return
+      $all('input[data-id]', rowsEl).forEach(function (cb) {
+        cb.checked = !!sel[cb.getAttribute('data-id')]
+        cb.indeterminate = false
+      })
+      $all('input[data-dir]', rowsEl).forEach(function (cb) {
         var node = tree.index[cb.getAttribute('data-dir')]
-        var total = node.ids.length + node.empties.length
-        var on = node.ids.filter(function (id) { return sel[id] }).length +
-          node.empties.filter(function (p) { return selDirs[p] }).length
+        if (!node) return
+        var total = node.fileCount + node.emptyCount
+        var on = node.selFiles + node.selEmpties
         cb.checked = total > 0 && on === total
         cb.indeterminate = on > 0 && on < total
       })
+    }
+
+    function renderWindow(force) {
+      if (destroyed || !rowsEl) return
+      var viewH = container.clientHeight || 340
+      var top = container.scrollTop || 0
+      var start = Math.max(0, Math.floor(top / TREE_ROW_H) - TREE_OVERSCAN)
+      var end = Math.min(visible.length, Math.ceil((top + viewH) / TREE_ROW_H) + TREE_OVERSCAN)
+      if (!force && start === lastStart && end === lastEnd) return
+      lastStart = start
+      lastEnd = end
+      rowsEl.style.top = (start * TREE_ROW_H) + 'px'
+      var html = ''
+      for (var i = start; i < end; i++) html += rowHtml(visible[i])
+      rowsEl.innerHTML = html
+      syncMountedChecks()
+    }
+
+    function toggleFile(id, on) {
+      var f = tree.fileById[id]
+      if (!f || !!sel[id] === on) return
+      sel[id] = on
+      var delta = on ? 1 : -1
+      var dSize = delta * f.size
+      for (var p = f.parent; p; p = p.parent) {
+        p.selFiles += delta
+        p.selSize += dSize
+      }
+    }
+
+    function toggleDir(node, on) {
+      var dFiles = 0
+      var dEmpties = 0
+      var dSize = 0
+      var stack = [node]
+      while (stack.length) {
+        var cur = stack.pop()
+        for (var fi = 0; fi < cur.files.length; fi++) {
+          var f = cur.files[fi]
+          if (!!sel[f.id] !== on) {
+            sel[f.id] = on
+            dFiles += on ? 1 : -1
+            dSize += on ? f.size : -f.size
+          }
+        }
+        if (cur.empty && !!selDirs[cur.path] !== on) {
+          selDirs[cur.path] = on
+          dEmpties += on ? 1 : -1
+        }
+        cur.selFiles = on ? cur.fileCount : 0
+        cur.selEmpties = on ? cur.emptyCount : 0
+        cur.selSize = on ? cur.size : 0
+        for (var di = 0; di < cur.order.length; di++) stack.push(cur.dirs[cur.order[di]])
+      }
+      if (dFiles || dEmpties || dSize) {
+        for (var p = node.parent; p; p = p.parent) {
+          p.selFiles += dFiles
+          p.selEmpties += dEmpties
+          p.selSize += dSize
+        }
+      }
+    }
+
+    function notify() {
+      syncMountedChecks()
       if (onChange) onChange(api_)
     }
 
-    container.addEventListener('change', function (e) {
+    function onScroll() {
+      if (rafId || destroyed) return
+      rafId = window.requestAnimationFrame(function () {
+        rafId = 0
+        renderWindow(false)
+      })
+    }
+
+    function onChangeEvt(e) {
       var cb = e.target
       if (!cb || cb.type !== 'checkbox') return
       if (cb.hasAttribute('data-id')) {
-        sel[cb.getAttribute('data-id')] = cb.checked
+        toggleFile(cb.getAttribute('data-id'), cb.checked)
       } else if (cb.hasAttribute('data-dir')) {
         var node = tree.index[cb.getAttribute('data-dir')]
-        node.ids.forEach(function (id) { sel[id] = cb.checked })
-        node.empties.forEach(function (p) { selDirs[p] = cb.checked })
+        if (node) toggleDir(node, cb.checked)
       }
-      sync()
-    })
+      notify()
+    }
 
-    var sizes = dict()
-    items.forEach(function (it) { sizes[it.id] = it.size })
+    function toggleExpand(path, refocus) {
+      var node = tree.index[path]
+      if (!node || (!node.order.length && !node.files.length)) return
+      expanded[path] = !expanded[path]
+      rebuildVisible()
+      renderWindow(true)
+      if (refocus && rowsEl) {
+        var nodes = $all('[data-toggle]', rowsEl)
+        for (var i = 0; i < nodes.length; i++) {
+          if (nodes[i].getAttribute('data-toggle') === path) {
+            if (typeof nodes[i].focus === 'function') nodes[i].focus()
+            break
+          }
+        }
+      }
+    }
+
+    function onClickEvt(e) {
+      if (e.target && e.target.type === 'checkbox') return
+      var row = e.target && e.target.closest ? e.target.closest('[data-toggle]') : null
+      if (!row || !container.contains(row)) return
+      toggleExpand(row.getAttribute('data-toggle'), false)
+    }
+
+    function onKeyDownEvt(e) {
+      if (e.target && e.target.type === 'checkbox') return
+      if (e.key !== 'Enter' && e.key !== ' ' && e.key !== 'Spacebar') return
+      var row = e.target && e.target.closest ? e.target.closest('[data-toggle]') : null
+      if (!row || !container.contains(row)) return
+      e.preventDefault()
+      toggleExpand(row.getAttribute('data-toggle'), true)
+    }
+
+    container.addEventListener('scroll', onScroll, { passive: true })
+    container.addEventListener('change', onChangeEvt)
+    container.addEventListener('click', onClickEvt)
+    container.addEventListener('keydown', onKeyDownEvt)
+
+    function destroy() {
+      if (destroyed) return
+      destroyed = true
+      if (rafId) { window.cancelAnimationFrame(rafId); rafId = 0 }
+      container.removeEventListener('scroll', onScroll)
+      container.removeEventListener('change', onChangeEvt)
+      container.removeEventListener('click', onClickEvt)
+      container.removeEventListener('keydown', onKeyDownEvt)
+      visible = []
+      container.innerHTML = ''
+      if (container.__ruTreeDestroy === destroy) delete container.__ruTreeDestroy
+    }
+    container.__ruTreeDestroy = destroy
+
     var api_ = {
       setAll: function (on) {
-        tree.root.ids.forEach(function (id) { sel[id] = on })
-        tree.root.empties.forEach(function (p) { selDirs[p] = on })
-        sync()
+        on = !!on
+        for (var i = 0; i < tree.allIds.length; i++) sel[tree.allIds[i]] = on
+        for (var j = 0; j < tree.allEmpties.length; j++) selDirs[tree.allEmpties[j]] = on
+        for (var p = 0; p < tree.post.length; p++) {
+          var n = tree.post[p]
+          n.selFiles = on ? n.fileCount : 0
+          n.selEmpties = on ? n.emptyCount : 0
+          n.selSize = on ? n.size : 0
+        }
+        notify()
       },
-      selectedIds: function () { return tree.root.ids.filter(function (id) { return sel[id] }) },
-      selectedEmptyDirs: function () { return tree.root.empties.filter(function (p) { return selDirs[p] }) },
-      selectedSize: function () {
-        return this.selectedIds().reduce(function (s, id) { return s + (sizes[id] || 0) }, 0)
-      },
+      selectedFileCount: function () { return tree.root.selFiles },
+      selectedEmptyCount: function () { return tree.root.selEmpties },
+      selectedIds: function () { return tree.allIds.filter(function (id) { return sel[id] }) },
+      selectedEmptyDirs: function () { return tree.allEmpties.filter(function (p) { return selDirs[p] }) },
+      selectedSize: function () { return tree.root.selSize },
       allSelected: function () {
-        return this.selectedIds().length === tree.root.ids.length &&
-          this.selectedEmptyDirs().length === tree.root.empties.length
+        return tree.root.selFiles === tree.root.fileCount && tree.root.selEmpties === tree.root.emptyCount
       },
+      refresh: function () { renderWindow(true) },
+      destroy: destroy,
     }
-    sync()
+
+    if (rowsEl) {
+      rebuildVisible()
+      renderWindow(true)
+    }
+    if (onChange) onChange(api_)
     return api_
   }
 
@@ -433,7 +698,10 @@
       '<div class="bar"><div style="width:' + pct + '%"></div></div>' +
       '<div class="counts">' + counts + '</div>' +
       (task.message ? '<div class="msg ' + (task.status === 'done' ? '' : 'warn') + '">' + esc(task.message) + '</div>' : '') +
-      ((task.warnings || []).length ? '<div class="msg warn">' + esc(task.warnings.slice(0, 3).join('；')) + '</div>' : '') +
+      ((task.warnings || []).length ? '<div class="msg warn">' + esc(task.warnings.slice(0, 3).join('；')) +
+        ((task.warnings.length > 3 || task.warnings_omitted)
+          ? '（另有 ' + (Math.max(0, task.warnings.length - 3) + (task.warnings_omitted || 0)) + ' 条告警已省略）'
+          : '') + '</div>' : '') +
       (task.status === 'running' && (task.current || []).length ? '<div class="hint">正在处理：' + esc(task.current.join('、')) + '</div>' : '') +
       '<div class="row">' +
       (isActive(task) ? '<button class="btn small danger" data-act="cancel">取消</button>' : '') +
@@ -441,12 +709,20 @@
       '<button class="btn small" data-act="detail">' + (detail ? '收起明细' : '查看明细') + '</button>' +
       (!isActive(task) && !compact ? '<button class="btn small danger" data-act="delete">删除记录</button>' : '') +
       '</div>'
-    if (detail && detail.items) {
-      var shown = detail.items.filter(function (i) { return i.status !== 'success' }).slice(0, 300)
-      html += '<div class="itemlist">' + (shown.length ? shown.map(function (i) {
-        return '<div class="it"><span class="badge ' + (own(ITEM_CLASS, i.status) || '') + '">' + (own(ITEM_TEXT, i.status) || esc(i.status)) + '</span>' +
-          '<span class="p">' + esc(i.path) + '</span><span class="m">' + esc(i.message || '') + '</span></div>'
-      }).join('') : '<div class="hint">全部成功</div>') + '</div>'
+    if (detail) {
+      if (detail.lost) {
+        html += '<div class="itemlist"><div class="msg err">任务明细文件丢失或损坏</div></div>'
+      } else if (Array.isArray(detail.items)) {
+        var shown = detail.items.filter(function (i) { return i.status !== 'success' }).slice(0, 300)
+        var emptyMsg = total === 0
+          ? '无文件条目（仅包含空目录）'
+          : ((c.success || 0) >= total ? '全部成功' : '当前暂无非成功明细')
+        html += '<div class="itemlist">' + (shown.length ? shown.map(function (i) {
+          return '<div class="it"><span class="badge ' + (own(ITEM_CLASS, i.status) || '') + '">' + (own(ITEM_TEXT, i.status) || esc(i.status)) + '</span>' +
+            '<span class="p">' + esc(i.path) + '</span><span class="m">' + esc(i.message || '') + '</span></div>'
+        }).join('') + (detail.items_truncated ? '<div class="hint">仅展示前 300 条未成功项</div>' : '')
+          : '<div class="hint">' + emptyMsg + '</div>') + '</div>'
+      }
     }
     return html + '</div>'
   }
@@ -456,8 +732,22 @@
     opts = opts || {}
     var expanded = dict()
     var details = dict()
+    var detailVer = dict()
     var timer = null
     var stopped = false
+    var reqSeq = 0
+
+    function taskDetailKey(t) {
+      var c = t.counts || {}
+      return [t.status, t.view_gen || 0, t.updated_at || 0, t.finished_at || 0, c.pending || 0, c.success || 0, c.failed || 0].join('|')
+    }
+
+    function needsDetailFetch(t) {
+      if (!expanded[t.id]) return false
+      if (!details[t.id]) return true
+      if (isActive(t)) return true
+      return detailVer[t.id] !== taskDetailKey(t)
+    }
 
     function render(tasks) {
       if (!tasks.length) {
@@ -469,23 +759,37 @@
       }).join('')
     }
 
+    function detailQuery() { return '?exclude_status=success&items_limit=300' }
+
     function refresh() {
       clearTimeout(timer)
       if (stopped) return Promise.resolve()
+      var seq = ++reqSeq
       var p = opts.only
-        ? api('GET', '/receive/tasks/' + opts.only).then(function (t) { details[t.id] = t; return [t] })
+        ? api('GET', '/receive/tasks/' + opts.only + '?include_items=0').then(function (t) { return [t] })
         : api('GET', '/receive/tasks').then(function (res) { return res.tasks || [] })
       return p.then(function (tasks) {
-        var jobs = tasks.filter(function (t) { return expanded[t.id] && !opts.only }).map(function (t) {
-          return api('GET', '/receive/tasks/' + t.id).then(function (d) { details[t.id] = d })
+        if (stopped || seq !== reqSeq) return
+        var live = dict()
+        tasks.forEach(function (t) { live[t.id] = true })
+        Object.keys(details).forEach(function (id) {
+          if (!live[id] || !expanded[id]) { delete details[id]; delete detailVer[id] }
+        })
+        var jobs = tasks.filter(needsDetailFetch).map(function (t) {
+          var key = taskDetailKey(t)
+          return api('GET', '/receive/tasks/' + t.id + detailQuery()).then(function (d) {
+            if (!stopped && seq === reqSeq) { details[t.id] = d; detailVer[t.id] = key }
+          })
         })
         return Promise.all(jobs).then(function () {
+          if (stopped || seq !== reqSeq) return
           render(tasks)
           if (opts.onUpdate) opts.onUpdate(tasks)
           var active = tasks.some(isActive)
           timer = setTimeout(refresh, active ? 1500 : 10000)
         })
       }).catch(function (err) {
+        if (stopped || seq !== reqSeq) return
         container.innerHTML = '<div class="msg err">' + esc(err.message) + '</div>'
         timer = setTimeout(refresh, 5000)
       })
@@ -498,6 +802,7 @@
       var act = btn.getAttribute('data-act')
       if (act === 'detail') {
         expanded[id] = !expanded[id]
+        if (!expanded[id]) { delete details[id]; delete detailVer[id] }
         refresh()
         return
       }
@@ -537,27 +842,39 @@
     var pwd = $('.rf-pwd', container)
     var msg = $('.rf-msg', container)
     var preview = $('.rf-preview', container)
+    var parseBtn = $('.rf-parse', container)
     var picker = null
     var tree = null
     var lastText = ''
+    var parseSeq = 0
 
     if (opts.fixedTarget) {
       $('.rf-target', container).innerHTML = '<div class="hint">保存到：' + esc(opts.fixedTarget.label || '') + '</div>'
     }
 
-    function reset() { preview.classList.add('hidden'); tree = null }
-    text.addEventListener('input', function () { if (text.value.trim() !== lastText) reset() })
+    function reset() {
+      parseSeq++
+      lastText = ''
+      preview.classList.add('hidden')
+      if (tree && typeof tree.destroy === 'function') tree.destroy()
+      tree = null
+      parseBtn.disabled = false
+    }
+    text.addEventListener('input', function () {
+      if (text.value.trim() !== lastText) reset()
+    })
 
     function parse() {
       var value = text.value.trim()
       if (!value) { setMsg(msg, '请先粘贴分享链接或分享码', 'err'); return }
+      reset()
+      var mySeq = parseSeq
       lastText = value
       setMsg(msg, '解析中…')
-      reset()
-      var btn = $('.rf-parse', container)
-      btn.disabled = true
+      parseBtn.disabled = true
       api('POST', '/receive/preview', { text: value, password: pwd.value })
         .then(function (res) {
+          if (mySeq !== parseSeq) return
           if (res.need_password) {
             pwdRow.classList.remove('hidden')
             setMsg(msg, '这个分享需要提取码（Relay：' + res.relay_host + '）', 'warn')
@@ -568,10 +885,14 @@
           setMsg(msg, '')
         })
         .catch(function (err) {
+          if (mySeq !== parseSeq) return
           if (err.data && err.data.need_password) pwdRow.classList.remove('hidden')
           setMsg(msg, err.message, 'err')
         })
-        .then(function () { btn.disabled = false; DriveCat.resize() })
+        .then(function () {
+          if (mySeq === parseSeq) parseBtn.disabled = false
+          DriveCat.resize()
+        })
     }
 
     function showPreview(res) {
@@ -605,8 +926,9 @@
       }
       var countEl = $('.rf-count', container)
       var allBox = $('.rf-all', container)
+      if (tree && typeof tree.destroy === 'function') tree.destroy()
       tree = TreeSelect($('.rf-tree', container), res.items, res.empty_dirs, function (t) {
-        countEl.textContent = '已选 ' + t.selectedIds().length + ' / ' + res.file_count + ' 个文件 · ' + fmtSize(t.selectedSize())
+        countEl.textContent = '已选 ' + t.selectedFileCount() + ' / ' + res.file_count + ' 个文件 · ' + fmtSize(t.selectedSize())
         allBox.checked = t.allSelected()
       })
       allBox.onchange = function () { tree.setAll(allBox.checked) }
@@ -617,14 +939,15 @@
       if (!tree) return
       var target = opts.fixedTarget || (picker && picker.get())
       if (!target || !target.drive_id) { setMsg(msg, '请选择目标网盘', 'err'); return }
-      var ids = tree.selectedIds()
-      var dirs = tree.selectedEmptyDirs()
-      if (!ids.length && !dirs.length) { setMsg(msg, '请至少勾选一个文件', 'err'); return }
+      if (!tree.selectedFileCount() && !tree.selectedEmptyCount()) { setMsg(msg, '请至少勾选一个文件', 'err'); return }
       var body = {
         text: lastText, password: pwd.value, drive_id: target.drive_id, parent_id: target.parent_id,
         target_label: target.label || '',
       }
-      if (!tree.allSelected()) { body.selected_item_ids = ids; body.selected_empty_dirs = dirs }
+      if (!tree.allSelected()) {
+        body.selected_item_ids = tree.selectedIds()
+        body.selected_empty_dirs = tree.selectedEmptyDirs()
+      }
       var btn = $('.rf-start', container)
       btn.disabled = true
       setMsg(msg, '正在创建任务…')
@@ -641,7 +964,13 @@
     $('.rf-parse', container).addEventListener('click', parse)
     $('.rf-start', container).addEventListener('click', start)
     pwd.addEventListener('keydown', function (e) { if (e.key === 'Enter') parse() })
-    return { parse: parse, setText: function (v) { text.value = v } }
+    return {
+      parse: parse,
+      setText: function (v) {
+        text.value = v
+        if (text.value.trim() !== lastText) reset()
+      },
+    }
   }
 
   window.RU = {

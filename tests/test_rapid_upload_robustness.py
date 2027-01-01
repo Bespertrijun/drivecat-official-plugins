@@ -198,8 +198,8 @@ class PluginRobustnessTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn(task["id"], self.receiver._dirty)  # 写失败保留脏标记
         detail = f"receive_tasks/{task['id']}.json"
         self.assertIsNone(store.read(detail, None))
-        # 磁盘恢复后，_saver 下一轮把结果写下去
-        await wait_for(lambda: store.read(detail, None), timeout=5)
+        # 磁盘恢复后，_saver 下一轮把结果（明细 + 索引）全部写下去
+        await wait_for(lambda: store.read(detail, None) and task["id"] not in self.receiver._dirty and not self.receiver._index_dirty, timeout=5)
         self.assertEqual(store.read(detail, None)["items"][0]["status"], "success")
         index = store.read("receive_tasks.json", {})
         self.assertEqual([t["status"] for t in index["tasks"]], ["done"])
@@ -209,7 +209,10 @@ class PluginRobustnessTests(unittest.IsolatedAsyncioTestCase):
         text = self.legacy("a.bin")
         with mock.patch.object(self.receiver, "_items_of", side_effect=RuntimeError("bad detail")):
             task = await self.new_task(text)
-            await wait_for(lambda: self.receiver.tasks[task["id"]]["status"] not in ("queued", "running"))
+            await wait_for(
+                lambda: self.receiver.public_task(self.receiver.tasks[task["id"]], include_items=False)["status"]
+                not in ("queued", "running")
+            )
         rec = self.receiver.tasks[task["id"]]
         self.assertEqual(rec["status"], "failed")
         self.assertIn("bad detail", rec["message"])

@@ -97,11 +97,44 @@ class SavedLedger:
         self._remote: Dict[str, str] = {}      # "gid:pid" → 最近一次远程秒存的任务 ID（同帖合并）
         self._remote_locks: Dict[str, asyncio.Lock] = {}   # 2.16：按 (gid, pid) 的远程秒存入队锁
         self._inflight_remote: Dict[str, int] = {}         # R4-P2-02：等待锁 / 同步 / 拉清单中的同帖远程请求计数
+        self._exact_cache: Dict[Tuple[Any, ...], Tuple[int, int]] = {}  # (gid, pid, latest_rev, saved_rev, saved_count, last_saved_at) → (count, total)
+        self._sidecar_ok_cache: Dict[Tuple[Any, ...], bool] = {}       # (gid, pid, sidecar_file, sidecar_digest, stat) → bool
 
     # ── 台账读写 ──
 
     def _load(self) -> Dict[str, Dict[str, Any]]:
         return self.svc.gstore.load_saved()
+
+    def _load_summaries(self) -> Dict[str, Dict[str, Any]]:
+        loader = getattr(self.svc.gstore, "load_saved_summaries", None)
+        return loader() if callable(loader) else self.svc.gstore.load_saved()
+
+    def _load_one(self, gid: str, pid: str, *, include_sha1s: bool = True) -> Optional[Dict[str, Any]]:
+        loader = getattr(self.svc.gstore, "load_saved_entry", None)
+        if callable(loader):
+            return loader(gid, pid, include_sha1s=include_sha1s)
+        return self.svc.gstore.load_saved().get(_key(gid, pid))
+
+    def _save_one(self, gid: str, pid: str, entry: Dict[str, Any], *, update_sha1s: bool = True) -> None:
+        saver = getattr(self.svc.gstore, "save_saved_entry", None)
+        if callable(saver):
+            saver(gid, pid, entry, update_sha1s=update_sha1s)
+            return
+        saved = self._load()
+        saved[_key(gid, pid)] = entry
+        self._save(saved)
+
+    def _delete_one(self, gid: str, pid: str) -> bool:
+        deleter = getattr(self.svc.gstore, "delete_saved_entry", None)
+        if callable(deleter):
+            return deleter(gid, pid)
+        saved = self._load()
+        key = _key(gid, pid)
+        if key in saved:
+            saved.pop(key, None)
+            self._save(saved)
+            return True
+        return False
 
     def _save(self, saved: Dict[str, Dict[str, Any]]) -> None:
         self.svc.gstore.save_saved(saved)
@@ -119,9 +152,10 @@ class SavedLedger:
         if not isinstance(gid, str) or not gc.is_ident(pid):
             return 0
         key = _key(gid, pid)
-        rec = self._load_meta().get(key)
+        meta_one = getattr(self.svc.gstore, "load_saved_meta_entry", None)
+        rec = meta_one(gid, pid) if callable(meta_one) else self._load_meta().get(key)
         meta_cg = rec["clear_gen"] if isinstance(rec, dict) and rc.is_int(rec.get("clear_gen")) and rec["clear_gen"] >= 0 else 0
-        raw = self._load().get(key)
+        raw = self._load_one(gid, pid, include_sha1s=False)
         ent_cg = raw.get("clear_gen") if isinstance(raw, dict) and rc.is_int(raw.get("clear_gen")) and raw["clear_gen"] >= 0 else 0
         return max(meta_cg, ent_cg)
 
@@ -129,15 +163,20 @@ class SavedLedger:
         """R2-P2-02：识别 clear() 写入 meta 后、删 saved 前崩溃残留的幽灵条目。"""
         if not isinstance(raw, dict):
             return None
-        m = (meta if meta is not None else self._load_meta()).get(key)
+        if meta is not None:
+            m = meta.get(key)
+        else:
+            meta_one = getattr(self.svc.gstore, "load_saved_meta_entry", None)
+            gid, sep, pid = key.partition(":")
+            m = meta_one(gid, pid) if (sep and callable(meta_one)) else self._load_meta().get(key)
         meta_cg = m["clear_gen"] if isinstance(m, dict) and rc.is_int(m.get("clear_gen")) and m["clear_gen"] >= 0 else 0
         ent_cg = raw.get("clear_gen") if rc.is_int(raw.get("clear_gen")) and raw["clear_gen"] >= 0 else 0
         if meta_cg > ent_cg:
             return None
         return raw
 
-    def live_saved(self) -> Dict[str, Dict[str, Any]]:
-        saved = self._load()
+    def live_saved(self, *, include_sha1s: bool = True) -> Dict[str, Dict[str, Any]]:
+        saved = self._load() if include_sha1s else self._load_summaries()
         meta = self._load_meta()
         out: Dict[str, Dict[str, Any]] = {}
         for key, raw in saved.items():
@@ -153,7 +192,7 @@ class SavedLedger:
         key = _key(gid, pid)
         meta = self._load_meta()
         rec = meta.get(key) or {"clear_gen": 0, "intent_gen": 0}
-        entry = self._live_entry(key, self._load().get(key), meta) or {}
+        entry = self._live_entry(key, self._load_summaries().get(key), meta) or {}
         e_follow = entry.get("auto_follow_gen") if rc.is_int(entry.get("auto_follow_gen")) else 0
         e_skip = entry.get("skipped_gen") if rc.is_int(entry.get("skipped_gen")) else 0
         e_target = entry.get("target_gen") if rc.is_int(entry.get("target_gen")) else 0
@@ -169,7 +208,7 @@ class SavedLedger:
         key = _key(gid, pid)
         meta = self._load_meta()
         rec = meta.get(key) or {"clear_gen": 0, "intent_gen": 0}
-        raw = self._load().get(key)
+        raw = self._load_summaries().get(key)
         entry = raw if isinstance(raw, dict) else {}
         e_follow = entry.get("auto_follow_gen") if rc.is_int(entry.get("auto_follow_gen")) else 0
         e_skip = entry.get("skipped_gen") if rc.is_int(entry.get("skipped_gen")) else 0
@@ -215,14 +254,14 @@ class SavedLedger:
             return
         if rec.get("clear_gen", 0) != 0 or rec.get("intent_gen", 0) < gen:
             return
-        if key in self._load() or self._has_post_task(gid, pid) or self._has_inflight_activity(gid, pid):
+        if key in self._load_summaries() or self._has_post_task(gid, pid) or self._has_inflight_activity(gid, pid):
             return
         meta.pop(key, None)
         self._save_meta(meta)
 
-    def entry(self, gid: str, pid: str) -> Optional[Dict[str, Any]]:
+    def entry(self, gid: str, pid: str, *, include_sha1s: bool = True) -> Optional[Dict[str, Any]]:
         key = _key(gid, pid)
-        return self._live_entry(key, self._load().get(key))
+        return self._live_entry(key, self._load_one(gid, pid, include_sha1s=include_sha1s))
 
     def _post(self, gid: str, pid: str) -> Optional[Dict[str, Any]]:
         posts = self.svc.cache(gid).get("posts")
@@ -254,36 +293,121 @@ class SavedLedger:
 
     # ── 只读视图 ──
 
+    def _verify_sidecar_cached(self, gid: str, pid: str, entry: Dict[str, Any],
+                               sidecar_stat: Optional[Tuple[int, int]]) -> bool:
+        """P1-R4：按 (sidecar_file, sidecar_digest, stat) 缓存旁路完整性校验，manifest 过期后仍能捕获删改。"""
+        if not entry.get("sha1s_external"):
+            return True
+        if sidecar_stat is None:
+            return False
+        skey = (gid, pid, entry.get("sidecar_file"), entry.get("sidecar_digest"), sidecar_stat)
+        cached = self._sidecar_ok_cache.get(skey)
+        if cached is not None:
+            return cached
+        full = self._load_one(gid, pid, include_sha1s=True)
+        ok = isinstance(full, dict) and not full.get("sidecar_corrupt")
+        if len(self._sidecar_ok_cache) >= 2048:
+            self._sidecar_ok_cache.clear()
+        self._sidecar_ok_cache[skey] = ok
+        return ok
+
     def state(self, gid: str, pid: str, entry: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         """帖子的已存状态。saved=False 表示本机从没存过 / 标记过。
 
         status ∈ unsaved / partial / complete / has_update；count_exact=True 表示数量按当前清单交集精确计算。"""
-        entry = entry if entry is not None else self.entry(gid, pid)
+        entry = entry if entry is not None else self.entry(gid, pid, include_sha1s=False)
         if not entry:
             return {"saved": False, "status": "unsaved"}
-        seen = _sha1s(entry)
         saved_rev = _rev(entry.get("saved_revision"))
         latest = self.svc.known_revision(gid, pid)
         behind = bool(saved_rev) and latest > saved_rev
         manual = bool(entry.get("manual_marked"))
-        items = self._current_items(gid, pid)
-        exact = items is not None
-        if exact:
-            total: Optional[int] = len(items)
-            count = sum(1 for i in items if i["sha1"] in seen)
-        else:
+        # 先检查本地是否有最新 revision 的清单缓存；若无则优先复用与 revision 绑定的持久化精确计数，0 旁路文件读取
+        manifest_stat = None
+        stat_fn = getattr(self.svc.gstore, "stat_post_file", None)
+        if latest > 0 and callable(stat_fn):
+            manifest_stat = stat_fn(gid, MANIFESTS, pid)
+        sidecar_stat = None
+        stat_sidecar = getattr(self.svc.gstore, "stat_saved_sidecar", None)
+        has_sidecar_stat_fn = callable(stat_sidecar) or callable(stat_fn)
+        if entry.get("sha1s_external"):
+            if callable(stat_sidecar):
+                sidecar_stat = stat_sidecar(gid, pid, entry)
+            elif callable(stat_fn):
+                sidecar_stat = stat_fn(gid, "saved", pid)
+
+        exact = False
+        sidecar_corrupt = bool(entry.get("sidecar_corrupt"))
+        if not sidecar_corrupt and entry.get("sha1s_external") and has_sidecar_stat_fn:
+            if not self._verify_sidecar_cached(gid, pid, entry, sidecar_stat):
+                sidecar_corrupt = True
+        count = 0
+        total: Optional[int] = None
+        if latest > 0 and not sidecar_corrupt and (manifest_stat is not None or not callable(stat_fn)):
+            cache_key = (
+                gid, pid, latest, saved_rev,
+                entry.get("saved_count"), entry.get("last_saved_at"),
+                entry.get("sidecar_digest"),
+                manifest_stat, sidecar_stat,
+                len(entry["saved_sha1s"]) if isinstance(entry.get("saved_sha1s"), list) else None,
+            )
+            cached_res = self._exact_cache.get(cache_key)
+            if cached_res is not None:
+                count, total = cached_res
+                exact = True
+            else:
+                items = self._current_items(gid, pid)
+                if items is not None:
+                    full_entry = (
+                        entry if not (entry.get("sha1s_external") and "saved_sha1s" not in entry)
+                        else (self._load_one(gid, pid, include_sha1s=True) or entry)
+                    )
+                    if full_entry.get("sidecar_corrupt"):
+                        sidecar_corrupt = True
+                    else:
+                        exact = True
+                        seen = _sha1s(full_entry)
+                        total = len(items)
+                        count = sum(1 for i in items if i["sha1"] in seen)
+                        if len(self._exact_cache) >= 2048:
+                            self._exact_cache.clear()
+                        self._exact_cache[cache_key] = (count, total)
+        if not exact and not sidecar_corrupt:
+            card_total = self._post_total(gid, pid)
+            # P1-7：manifest 缓存 2h TTL 到期后，仅当存在与当前 revision 精确绑定的持久化计数才判为精确
+            if (latest > 0
+                    and entry.get("exact_revision") == latest
+                    and rc.is_int(entry.get("exact_saved_count"))
+                    and rc.is_int(entry.get("exact_total_items"))
+                    and (card_total is None or entry["exact_total_items"] == card_total)):
+                count = entry["exact_saved_count"]
+                total = entry["exact_total_items"]
+                exact = True
+            else:
+                total = card_total
+                if total is None and rc.is_int(entry.get("total_items")):
+                    total = entry["total_items"]
+                if entry.get("sha1s_external") and "saved_sha1s" not in entry and rc.is_int(entry.get("saved_count")):
+                    seen_len = entry["saved_count"]
+                else:
+                    seen_len = len(_sha1s(entry))
+                count = seen_len if total is None else min(seen_len, total)
+        elif sidecar_corrupt:
             total = self._post_total(gid, pid)
             if total is None and rc.is_int(entry.get("total_items")):
                 total = entry["total_items"]
-            count = len(seen) if total is None else min(len(seen), total)
+            count = entry["saved_count"] if rc.is_int(entry.get("saved_count")) else 0
 
-        if manual and not behind:
+        if sidecar_corrupt:
+            complete = False
+        elif manual and not behind:
             complete = True                    # 手动标记：按标记时的 revision 视为已存
         elif exact:
             # 交集精确：当前清单全部文件都已存（新版本只删了文件也算完整）；空清单要求版本不落后
             complete = count >= total and (total > 0 or not behind)
         else:
-            complete = total is not None and count >= total and not behind
+            # P1-7：无当前清单且无 revision 绑定的精确计数时，不把累计去重 SHA1 估算误判为“已全部保存”
+            complete = False
         has_update = not complete and behind
         if complete:
             status = "complete"
@@ -305,12 +429,14 @@ class SavedLedger:
             "manual_marked": manual,
             "auto_follow": bool(entry.get("auto_follow")),
         }
+        if sidecar_corrupt:
+            out["sidecar_corrupt"] = True
         out.update({k: entry.get(k) for k in LOCATION_KEYS})
         return out
 
     def annotate(self, gid: str, posts: Iterable[Dict[str, Any]]) -> List[Dict[str, Any]]:
-        """给帖子列表逐条加 saved 字段（只读一次台账与元数据文件）。"""
-        saved = self._load()
+        """给帖子列表逐条加 saved 字段（只读一次轻量台账摘要与元数据文件）。"""
+        saved = self._load_summaries()
         meta = self._load_meta()
         out = []
         for post in posts:
@@ -331,10 +457,11 @@ class SavedLedger:
         latest = self.svc.known_revision(gid, pid)
         if latest <= 0:
             raise UserError("群里没有这个资源（可能已被撤回）", 404)
-        saved = self._load()
         key = _key(gid, pid)
         cur_cg = self.clear_gen(gid, pid)
-        old = self._live_entry(key, saved.get(key)) or {}
+        old = self._live_entry(key, self._load_one(gid, pid, include_sha1s=True)) or {}
+        if old.get("sidecar_corrupt"):
+            raise UserError("该资源的本地已存名单文件缺失或损坏，无法覆盖标记；请先检查恢复或清除已存记录后重新保存")
         total = self._post_total(gid, pid)
         entry_new: Dict[str, Any] = {
             **old,
@@ -347,9 +474,8 @@ class SavedLedger:
         }
         if cur_cg > 0:
             entry_new["clear_gen"] = cur_cg
-        saved[key] = entry_new
-        self._save(saved)
-        return self.state(gid, pid, saved[key])
+        self._save_one(gid, pid, entry_new, update_sha1s=True)
+        return self.state(gid, pid, entry_new)
 
     def clear(self, gid: str, pid: str) -> Dict[str, Any]:
         """清除已存标记（连同追更开关和上次位置一起清掉；不动 115 里的文件）。
@@ -360,8 +486,7 @@ class SavedLedger:
         if not gc.is_ident(pid):
             raise UserError("帖子 ID 不合法")
         key = _key(gid, pid)
-        saved = self._load()
-        has_saved = key in saved
+        has_saved = key in self._load_summaries()
         has_meta = key in self._load_meta()
         has_known = self.svc.known_revision(gid, pid) > 0
         has_task = self._has_post_task(gid, pid)
@@ -369,8 +494,9 @@ class SavedLedger:
         if has_saved or has_meta or has_known or has_task or has_inflight:
             self._bump_clear(gid, pid)
         if has_saved:
-            saved.pop(key, None)
-            self._save(saved)
+            self._delete_one(gid, pid)
+        self._exact_cache = {k: v for k, v in self._exact_cache.items() if (k[0], k[1]) != (gid, pid)}
+        self._sidecar_ok_cache = {k: v for k, v in self._sidecar_ok_cache.items() if (k[0], k[1]) != (gid, pid)}
         receiver = getattr(self.svc, "receiver", None)
         if receiver is None or not self._task_active(receiver, self._remote.get(key)):
             self._remote.pop(key, None)
@@ -378,12 +504,22 @@ class SavedLedger:
 
     def forget_group(self, gid: str) -> int:
         prefix = f"{gid}:"
-        saved = self._load()
-        keys = [k for k in saved if k.startswith(prefix)]
-        for k in keys:
-            saved.pop(k, None)
-        if keys:
-            self._save(saved)
+        batch_del = getattr(self.svc.gstore, "delete_saved_group", None)
+        if callable(batch_del):
+            removed = batch_del(gid)
+        else:
+            saved = self._load_summaries()
+            keys = [k for k in saved if k.startswith(prefix)]
+            for k in keys:
+                _, _, pid = k.partition(":")
+                if gc.is_ident(pid):
+                    self._delete_one(gid, pid)
+                else:
+                    saved.pop(k, None)
+                    self._save(saved)
+            removed = len(keys)
+        self._exact_cache = {k: v for k, v in self._exact_cache.items() if k[0] != gid}
+        self._sidecar_ok_cache = {k: v for k, v in self._sidecar_ok_cache.items() if k[0] != gid}
         meta = self._load_meta()
         mkeys = [k for k in meta if k.startswith(prefix)]
         if mkeys:
@@ -393,7 +529,7 @@ class SavedLedger:
         for store in (self._remote, self._remote_locks):
             for k in [k for k in store if k.startswith(prefix)]:
                 store.pop(k, None)
-        return len(keys)
+        return removed
 
     # ── 增量秒存 ──
 
@@ -415,6 +551,8 @@ class SavedLedger:
         self.svc._require(gid)
         receiver = self._receiver()
         entry = self.entry(gid, pid) or {}
+        if entry.get("sidecar_corrupt"):
+            raise UserError("该资源的本地已存名单文件缺失或损坏，无法执行增量秒存；请先检查恢复或打开详情重新全选保存", 409)
         if drive_id is None:
             drive_id = entry.get("drive_id")
         if not rc.is_int(drive_id):
@@ -508,6 +646,8 @@ class SavedLedger:
 
         title = self._title(gid, pid, manifest.get("title", "") or pid)
         entry = self.entry(gid, pid)
+        if isinstance(entry, dict) and entry.get("sidecar_corrupt"):
+            return "error", f"「{title}」本地已存/跳过名单文件缺失或损坏，已暂停远程秒存以免覆盖跳过名单，请在客户端检查或重新全选保存"
         seen = _sha1s(entry, self.log, f"{key}.saved_sha1s")
         state = self.state(gid, pid, entry) if entry else {"saved": False}
         if entry and not seen and state.get("manual_marked") and not state.get("has_update"):

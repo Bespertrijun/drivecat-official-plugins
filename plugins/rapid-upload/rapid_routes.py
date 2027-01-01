@@ -9,15 +9,16 @@ from typing import Any, Callable, Dict, List, Optional
 
 from fastapi import APIRouter, Depends, Query
 from fastapi.responses import JSONResponse, Response
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 from rapid_common import HostTooOld, UserError, host_method, is_auth_error, is_rate_limit_error, scan_selection
 from rapid_codec import code_path_error, format_code
+from rapid_crypto import MAX_EMPTY_DIRS, MAX_ITEM_ID_CHARS, MAX_ITEMS, MAX_PATH_CHARS
 from rapid_netguard import RelayAddressError, normalize_relay_url, same_origin
 from rapid_relay import RelayClient, RelayError, describe_relay_error, session_for
 from rapid_store import DEFAULT_SETTINGS, coerce_setting
 
-MAX_TEXT_CHARS = 4_000_000
+MAX_TEXT_CHARS = 16_000_000  # 旧 115:// 分享码 / 链接文本输入上限（独立于 16 MiB 清单 UTF-8 明文上限）
 
 
 def auth_dependencies() -> List[Any]:
@@ -45,7 +46,7 @@ class SelectedItem(BaseModel):
 class CreateShareBody(BaseModel):
     drive_id: int
     parent_id: str = Field(default="0", max_length=200)
-    items: List[SelectedItem] = Field(min_length=1, max_length=5000)
+    items: List[SelectedItem] = Field(min_length=1, max_length=MAX_ITEMS)
     title: str = Field(default="", max_length=1000)
     password: str = Field(default="", max_length=1000)
     ttl_seconds: int = 604800
@@ -55,7 +56,7 @@ class CreateShareBody(BaseModel):
 class ExportBody(BaseModel):
     drive_id: int
     parent_id: str = Field(default="0", max_length=200)
-    items: List[SelectedItem] = Field(min_length=1, max_length=5000)
+    items: List[SelectedItem] = Field(min_length=1, max_length=MAX_ITEMS)
 
 
 class PreviewBody(BaseModel):
@@ -69,8 +70,22 @@ class CreateTaskBody(BaseModel):
     drive_id: int
     parent_id: str = Field(default="0", max_length=200)
     target_label: str = Field(default="", max_length=1000)
-    selected_item_ids: Optional[List[str]] = None
-    selected_empty_dirs: Optional[List[str]] = None
+    selected_item_ids: Optional[List[str]] = Field(default=None, max_length=MAX_ITEMS)
+    selected_empty_dirs: Optional[List[str]] = Field(default=None, max_length=MAX_EMPTY_DIRS)
+
+    @field_validator("selected_item_ids")
+    @classmethod
+    def _bounded_item_ids(cls, value: Optional[List[str]]) -> Optional[List[str]]:
+        if value is not None and any(len(v) > MAX_ITEM_ID_CHARS for v in value):
+            raise ValueError("选择的文件 ID 过长")
+        return value
+
+    @field_validator("selected_empty_dirs")
+    @classmethod
+    def _bounded_empty_dirs(cls, value: Optional[List[str]]) -> Optional[List[str]]:
+        if value is not None and any(len(v) > MAX_PATH_CHARS for v in value):
+            raise ValueError("选择的空目录路径过长")
+        return value
 
 
 class RelayTestBody(BaseModel):
@@ -313,10 +328,20 @@ def build_router(plugin: Any) -> APIRouter:
         return {"tasks": plugin.receiver.list_tasks()}
 
     @router.get("/receive/tasks/{task_id}")
-    async def get_task(task_id: str):
+    async def get_task(
+        task_id: str,
+        include_items: bool = Query(default=True),
+        exclude_status: Optional[str] = Query(default=None, max_length=32),
+        items_limit: Optional[int] = Query(default=None, ge=1, le=5000),
+    ):
         async def run():
             task = plugin.receiver.get_task(task_id)
-            return plugin.receiver.public_task(task, include_items=True)
+            return plugin.receiver.public_task(
+                task,
+                include_items=include_items,
+                exclude_status=exclude_status,
+                items_limit=items_limit,
+            )
         return await _guard(run)
 
     @router.post("/receive/tasks/{task_id}/retry")
@@ -330,7 +355,7 @@ def build_router(plugin: Any) -> APIRouter:
     @router.delete("/receive/tasks/{task_id}")
     async def delete_task(task_id: str):
         async def run():
-            plugin.receiver.delete(task_id)
+            await plugin.receiver.delete_async(task_id)
             return Response(status_code=204)
         return await _guard(run)
 

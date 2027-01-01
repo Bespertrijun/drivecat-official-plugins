@@ -152,6 +152,7 @@
   function closeDialog() {
     S.dlgSeq++                     // P2-06：关闭即作废旧弹窗票据（含手动关闭）
     if (S.trees && S.trees.picker && typeof S.trees.picker.destroy === 'function') S.trees.picker.destroy()
+    if (S.trees && S.trees.tree && typeof S.trees.tree.destroy === 'function') S.trees.tree.destroy()
     var box = $('#g-dlg', root)
     if (!box) return
     box.innerHTML = ''
@@ -728,7 +729,7 @@
         '。可只勾选需要的文件 / 空目录。'
       st.tree = RU.TreeSelect($('#gd-tree', root), items, dirs, function (tree) {
         var c = $('#gd-count', root)
-        if (c) c.textContent = '已选 ' + tree.selectedIds().length + ' / ' + items.length + ' 个文件 · ' + RU.fmtSize(tree.selectedSize())
+        if (c) c.textContent = '已选 ' + tree.selectedFileCount() + ' / ' + items.length + ' 个文件 · ' + RU.fmtSize(tree.selectedSize())
         var all = $('#gd-all', root)
         if (all) all.checked = tree.allSelected()
       })
@@ -745,9 +746,7 @@
     var d = S.trees
     if (d.kind !== 'detail' || d.gid !== S.gid) return
     if (!d.tree) { dlgMsg('文件清单还没加载好', 'err'); return }
-    var ids = d.tree.selectedIds()
-    var dirs = d.tree.selectedEmptyDirs()
-    if (!ids.length && !dirs.length) { dlgMsg('请至少勾选一个文件或空目录', 'err'); return }
+    if (!d.tree.selectedFileCount() && !d.tree.selectedEmptyCount()) { dlgMsg('请至少勾选一个文件或空目录', 'err'); return }
     var body = {}
     if (!useDefault) {
       var t = d.picker && d.picker.get()
@@ -755,8 +754,8 @@
       body = { drive_id: t.drive_id, parent_id: t.parent_id, target_label: t.label || '' }
     }
     if (!d.tree.allSelected()) {
-      body.selected_item_ids = ids
-      body.selected_empty_dirs = dirs
+      body.selected_item_ids = d.tree.selectedIds()
+      body.selected_empty_dirs = d.tree.selectedEmptyDirs()
       if (typeof d.revision === 'number' && d.revision >= 1) body.expected_revision = d.revision
     }   // 全选时不传子集
     var followCb = $('#gd-follow', root)

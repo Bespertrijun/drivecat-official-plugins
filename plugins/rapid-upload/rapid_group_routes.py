@@ -13,10 +13,11 @@ from fastapi.responses import Response
 from pydantic import BaseModel, Field, field_validator
 
 from rapid_common import UserError
+from rapid_crypto import MAX_EMPTY_DIRS, MAX_ITEM_ID_CHARS, MAX_ITEMS, MAX_PATH_CHARS
 from rapid_group_store import MAX_BACKUP_CHARS
 
 MAX_LINK_CHARS = 8192
-MAX_SELECTED = 5000            # P2-02：秒存时选择的文件 / 空目录最多条数（与单个分享上限一致）
+MAX_SELECTED = MAX_ITEMS       # P2-02：秒存时选择的文件最多条数（与单个分享上限一致）
 MAX_QUERY_CHARS = 200          # 2.19：资源列表搜索词最大长度
 
 
@@ -86,7 +87,7 @@ class GroupSelectedItem(BaseModel):
 class PublishBody(BaseModel):
     drive_id: int
     parent_id: str = Field(default="0", max_length=200)
-    items: List[GroupSelectedItem] = Field(min_length=1, max_length=5000)
+    items: List[GroupSelectedItem] = Field(min_length=1, max_length=MAX_ITEMS)
     title: str = Field(default="", max_length=200)
     description: str = Field(default="", max_length=4000)
     tags: List[str] = Field(default_factory=list, max_length=16)
@@ -112,7 +113,7 @@ class FromShareBody(BaseModel):
 class RepublishBody(BaseModel):
     drive_id: Optional[int] = None
     parent_id: Optional[str] = Field(default=None, max_length=200)
-    items: Optional[List[GroupSelectedItem]] = Field(default=None, min_length=1, max_length=5000)
+    items: Optional[List[GroupSelectedItem]] = Field(default=None, min_length=1, max_length=MAX_ITEMS)
     change_summary: str = Field(default="", max_length=500)
 
 
@@ -133,16 +134,23 @@ class SavePostBody(BaseModel):
     drive_id: Optional[int] = None      # 为空时用本群的默认目录
     parent_id: Optional[str] = Field(default=None, max_length=200)
     target_label: Optional[str] = Field(default=None, max_length=1000)
-    # P2-02：选择数组最多 MAX_SELECTED 项，单项长度受限
+    # P2-02：选择数组受协议上限约束，单项长度分别按 ID / 路径上限校验
     selected_item_ids: Optional[List[str]] = Field(default=None, max_length=MAX_SELECTED)
-    selected_empty_dirs: Optional[List[str]] = Field(default=None, max_length=MAX_SELECTED)
+    selected_empty_dirs: Optional[List[str]] = Field(default=None, max_length=MAX_EMPTY_DIRS)
     enable_auto_follow: Optional[bool] = None
     expected_revision: Optional[int] = Field(default=None, ge=1)
 
-    @field_validator("selected_item_ids", "selected_empty_dirs")
+    @field_validator("selected_item_ids")
     @classmethod
-    def _bounded_items(cls, value: Optional[List[str]]) -> Optional[List[str]]:
-        if value is not None and any(len(v) > 4096 for v in value):
+    def _bounded_item_ids(cls, value: Optional[List[str]]) -> Optional[List[str]]:
+        if value is not None and any(len(v) > MAX_ITEM_ID_CHARS for v in value):
+            raise ValueError("选择项过长")
+        return value
+
+    @field_validator("selected_empty_dirs")
+    @classmethod
+    def _bounded_empty_dirs(cls, value: Optional[List[str]]) -> Optional[List[str]]:
+        if value is not None and any(len(v) > MAX_PATH_CHARS for v in value):
             raise ValueError("选择项过长")
         return value
 

@@ -38,6 +38,8 @@ from rapid_relay import session_for
 from rapid_store import JsonStore
 
 FLUSH_INTERVAL = 30            # 保种注册攒批间隔（秒）
+MANIFEST_CACHE_TTL = 7200      # manifests 本地明文缓存未访问 2 小时后自动过期清理
+MANIFEST_PRUNE_INTERVAL = 600  # 维护循环每 10 分钟检查一次过期 manifests 缓存
 SYNC_PAGE_LIMIT = 200
 MAX_SYNC_PAGES = 100           # 单次同步最多翻页数，防止 Relay 返回异常分页时死循环
 MANIFESTS = "manifests"
@@ -131,16 +133,35 @@ class GroupService:
         self._loop_task: Optional[asyncio.Task] = None
         # 2.3：WS 临时认证拒绝（rate_limited / retry_later / too_many_groups）的退避重试：gid → (已重试次数, TimerHandle)
         self._auth_retry: Dict[str, Tuple[int, Any]] = {}
+        self._started = False
         self._closing = False
 
     # ── 生命周期 ──
 
+    def is_ready_for_commits(self) -> bool:
+        """P0-1：仅在 start() 加载完 groups_index.json（或测试显式预填 groups）后才允许消费群组待落账任务。"""
+        return self._started or bool(self.groups)
+
     async def start(self) -> None:
         self.groups = self.gstore.load_index()
+        migrate = getattr(self.gstore, "migrate_saved_if_needed", None)
+        if callable(migrate):
+            try:
+                migrate()
+            except Exception as exc:  # noqa: BLE001 - 迁移失败不阻断启动，保留原数据下次再试
+                self.log.warning(f"[RapidUpload] 启动迁移群组已存台账失败: {exc}")
+        self._started = True
         self.hub.attach_groups(self)
         self.sync.start()                      # 宿主要求首次 subscribe 在事件循环里（on_load 内）
         self._loop_task = asyncio.create_task(self._maintain())
         await self.hub.reconcile()
+        # P0-R3：先重放重启/异常中断前尚未落账的群组终态任务，再恢复自动追更，避免旧台账漏跳过名单
+        replay = getattr(self.receiver, "replay_pending_group_commits", None) if self.receiver is not None else None
+        if callable(replay):
+            try:
+                replay()
+            except Exception as exc:  # noqa: BLE001
+                self.log.warning(f"[RapidUpload] 启动重放待落账群组任务失败: {exc}")
         # 2.13：插件重启后恢复消费已持久化、尚未追上的 pending_revision
         self._spawn(self.sync.recover_pending_follows())
 
@@ -161,6 +182,7 @@ class GroupService:
         self.seed.flush_files()
 
     async def _maintain(self) -> None:
+        last_manifest_prune = 0.0
         while True:
             await asyncio.sleep(FLUSH_INTERVAL)
             try:
@@ -168,10 +190,21 @@ class GroupService:
                 self.seed.flush_files()
                 self.seed.prune()
                 self._prune_cmds()
+                now_mono = time.monotonic()
+                if now_mono - last_manifest_prune >= MANIFEST_PRUNE_INTERVAL:
+                    last_manifest_prune = now_mono
+                    self.prune_manifests()
             except asyncio.CancelledError:
                 raise
             except Exception as exc:  # noqa: BLE001 - 维护循环不能因为单次失败退出
                 self.log.warning(f"[RapidUpload] 群组维护失败: {type(exc).__name__}: {exc}")
+
+    def prune_manifests(self, *, now: Optional[float] = None) -> int:
+        prune_fn = getattr(self.gstore, "prune_expired_manifests", None)
+        if not callable(prune_fn):
+            return 0
+        keep = set(getattr(self.sync, "_scanning", ()))
+        return prune_fn(MANIFEST_CACHE_TTL, now=now, keep=keep)
 
     def _spawn(self, coro: Awaitable[Any]) -> None:
         if self._closing:
@@ -857,7 +890,7 @@ class GroupService:
 
     # ── 2.7：版本单调 / 删除墓碑 / 身份代次 / 同版本密文摘要 ──
 
-    NAME_INDEX_MAX = 5000              # 2.19：每帖文件名索引最多条目
+    NAME_INDEX_MAX = rc.MAX_ITEMS      # 2.19：每帖文件名索引最多条目（仍受 NAME_INDEX_CHARS 限制）
     NAME_INDEX_CHARS = 256 * 1024      # 2.19：每帖文件名索引总字符上限
 
     @staticmethod
@@ -1056,24 +1089,43 @@ class GroupService:
             cache = self._check_fresh(gid, pid, rev, snap, gen)
             if not self._digest_ok(gid, cache, pid, rev, **digests):
                 raise UserError("Relay 返回的资源内容与已验证的同版本不一致，已拒绝", 502)
+            cache_dirty = False
             if not reuse:
                 self.gstore.save_post_file(gid, MANIFESTS, pid,
                                            {"revision": rev, "author_member_id": author, "manifest": manifest})
+                cache_dirty = True
+            else:
+                touch_fn = getattr(self.gstore, "touch_post_file", None)
+                if callable(touch_fn):
+                    touch_fn(gid, MANIFESTS, pid)
             self._record_digests(cache, pid, rev, **digests)
-            self._index_names(cache, pid, rev, manifest)
-            cache["max_rev"][pid] = max(rev, cache["max_rev"].get(pid, 0))
+            fnames = cache.get("file_names")
+            has_names = isinstance(fnames, dict) and isinstance(fnames.get(pid), dict) and fnames[pid].get("revision") == rev
+            if not reuse or not has_names:
+                self._index_names(cache, pid, rev, manifest)
+                cache_dirty = True
+            if rev > cache["max_rev"].get(pid, 0):
+                cache["max_rev"][pid] = rev
+                cache_dirty = True
             entry = cache["posts"].get(pid)
             prev = entry if isinstance(entry, dict) else {}
-            cache["posts"][pid] = {**prev, "post_id": pid, "author_member_id": author, "revision": rev, "card": card,
-                                   **{k: post[k] for k in ("seq", "change_ver", "manifest_size", "invalid_reports",
-                                                           "my_report", "created_at", "updated_at") if k in post}}
+            new_entry = {**prev, "post_id": pid, "author_member_id": author, "revision": rev, "card": card,
+                         **{k: post[k] for k in ("seq", "change_ver", "manifest_size", "invalid_reports",
+                                                 "my_report", "created_at", "updated_at") if k in post}}
+            if new_entry != prev:
+                cache["posts"][pid] = new_entry
+                cache_dirty = True
             seeders = post.get("online_seeders")
             if rc.is_int(seeders):
                 if seeders > 0:
-                    cache["online"][pid] = seeders
-                else:
+                    if cache["online"].get(pid) != seeders:
+                        cache["online"][pid] = seeders
+                        cache_dirty = True
+                elif pid in cache["online"]:
                     cache["online"].pop(pid, None)
-            self._save_cache(gid)
+                    cache_dirty = True
+            if cache_dirty:
+                self._save_cache(gid)
         info = {"post_id": pid, "revision": rev, "author_member_id": author, "seq": post.get("seq"),
                 "card": card, "online_seeders": seeders if rc.is_int(seeders) else 0}
         return info, manifest
@@ -1134,27 +1186,41 @@ class GroupService:
         # 2.6 ⑪：identity_id 与 member_id 都缺失 / 为空 —— 没有任何有效身份依据，绝不仅凭相同 epoch 放行
         return False
 
-    def record_saved(self, task: Dict[str, Any], items: List[Dict[str, Any]]) -> None:
-        """群来源接收任务结束（含中断）的唯一入口：先写已存台账 / 保种映射，再通知 task_listeners
-        （个人「追更完成」通知等）。台账写失败也照常通知；监听方出错不影响台账。
+    def record_saved(self, task: Dict[str, Any], items: List[Dict[str, Any]]) -> bool:
+        """群来源接收任务结束（含中断）的唯一入口：先写已存台账 / 保种映射，成功后再通知 task_listeners
+        （自动追更补追、个人「追更完成」通知等）。
+        P0-1：群索引尚未加载完成前绝不将未加载的群误判为身份失效而返回 True，而是返回 False 保留 pending。
+        P0-R3 / P1-2：若 _record_saved（含取消追更版本落盘）写盘失败则绝不触发 task_listeners，
+        并返回 False 保留 group_commit_pending 供后续自动重放并持续阻断同帖自动追更。
         2.6 ①：身份代次不匹配（覆盖导入换了身份）的旧任务既不写回新身份台账/保种，也不触发后续追更/通知。"""
+        if not self.is_ready_for_commits():
+            return False
         source = task.get("source") if isinstance(task, dict) else None
         if not self.matches_identity(source or {}):
-            return
+            return True
         try:
             self._record_saved(task, items)
-        finally:
-            for listener in list(self.task_listeners):
-                try:
-                    listener(task, items)
-                except Exception as exc:  # noqa: BLE001 - 通知失败不能影响任务终态
-                    self.log.warning(f"[RapidUpload] 处理任务结束通知失败: {type(exc).__name__}: {exc}")
+        except Exception as exc:  # noqa: BLE001 - 台账写失败绝不触发追更监听，保留待落账状态稍后重放
+            self.log.warning(f"[RapidUpload] 写入群组已存台账失败，暂缓触发后续追更: {type(exc).__name__}: {exc}")
+            return False
+        for listener in list(self.task_listeners):
+            try:
+                listener(task, items)
+            except Exception as exc:  # noqa: BLE001 - 通知失败不能影响任务终态
+                self.log.warning(f"[RapidUpload] 处理任务结束通知失败: {type(exc).__name__}: {exc}")
+        return True
 
     def _record_saved(self, task: Dict[str, Any], items: List[Dict[str, Any]]) -> None:
         """成功 / 已存在的文件记进已存台账；该群开了 auto_seed 时
         更新本机保种映射并立即攒成一批 group_register（M1：绝不逐文件发帧）。"""
-        # P1-01：主动取消的任务绝不落账或开启追更；中断 / 登录失效等可恢复终态保留 source 待恢复完成后统一提交
-        if task.get("status") in ("cancelled", "interrupted", "auth_expired"):
+        # P1-01 / P1-2：主动取消的任务绝不落账或开启追更；若为自动追更取消，在此同步持久化 cancelled_follow_revision，
+        # 使写盘失败能被 record_saved() 捕获并保留 group_commit_pending 供重放。中断 / 登录失效等可恢复终态保留 source
+        status = task.get("status")
+        if status == "cancelled":
+            if task.get("auto_follow") and hasattr(self.sync, "record_cancelled_follow"):
+                self.sync.record_cancelled_follow(task)
+            return
+        if status in ("interrupted", "auth_expired"):
             return
         source = task.get("source") or {}
         if not self.matches_identity(source):
@@ -1180,18 +1246,33 @@ class GroupService:
         target = task.get("target") or {}
         total = source.get("total_items")
         key = f"{gid}:{pid}"
-        saved = self.gstore.load_saved()
-        raw_old = saved.get(key)
+        loader_one = getattr(self.gstore, "load_saved_entry", None)
+        raw_old = loader_one(gid, pid, include_sha1s=True) if callable(loader_one) else self.gstore.load_saved().get(key)
         old = self.ledger._live_entry(key, raw_old) if hasattr(self.ledger, "_live_entry") else (
             raw_old if isinstance(raw_old, dict) else None
         )
         old = old if isinstance(old, dict) else {}
+        if old.get("sidecar_corrupt") and source.get("full_selection") is not True:
+            self.log.warning(
+                f"[RapidUpload] 群 {gid} 资源 {pid} 的已存/跳过名单旁路文件损坏，拒绝以非全选任务覆盖旧台账"
+            )
+            try:
+                self.add_alert(
+                    gid, "saved_sidecar_corrupt",
+                    f"资源 {pid} 的已存/跳过名单旁路文件缺失或损坏，已暂停覆盖更新，请检查或重新全选保存",
+                    dedup_key=f"saved_corrupt:{pid}", post_id=pid,
+                )
+            except Exception:  # noqa: BLE001
+                pass
+            return
         was_manual_marked = bool(old.get("manual_marked"))
         old_rev = old.get("saved_revision") if rc.is_int(old.get("saved_revision")) else 0
         # P2-02：真实保存落地后以真实保存版本为准并清除手动标记，避免假完整或掩盖待补追的新版本
         saved_rev = rev if was_manual_marked else max(old_rev, rev)
-        sha1s = sha1_set(old.get("saved_sha1s"), self.log, f"{key}.saved_sha1s")
+        old_sha1s = sha1_set(old.get("saved_sha1s"), self.log, f"{key}.saved_sha1s")
+        sha1s = set(old_sha1s)
         sha1s.update(i["sha1"] for i in done)
+        sha1s_changed = sha1s != old_sha1s
 
         # P1-02 / P1-03：接收侧首次转存勾选自动追更（3A：完成且至少 1 个文件成功/已存在时原子生效）；
         # 通过统一单调递增的 intent_gen（建任务前、显式 PUT、clear() 共享）防护并发覆写；
@@ -1296,8 +1377,39 @@ class GroupService:
             entry_new["skipped_sha1s"] = new_skipped
         else:
             entry_new.pop("skipped_sha1s", None)
-        saved[key] = entry_new
-        self.gstore.save_saved(saved)
+        # P1-7：在本地清单缓存可用（或全选且全部完成）时持久化与 saved_rev 绑定的精确计数，
+        # 避免 2h manifest TTL 到期后用累计去重 SHA1 数误判“已全部保存”
+        exact_written = False
+        try:
+            cached_m = self.gstore.load_post_file(gid, "manifests", pid)
+        except Exception:  # noqa: BLE001
+            cached_m = None
+        if (isinstance(cached_m, dict) and cached_m.get("revision") == saved_rev
+                and isinstance(cached_m.get("manifest"), dict)
+                and isinstance(cached_m["manifest"].get("items"), list)):
+            m_items = [it for it in cached_m["manifest"]["items"] if isinstance(it, dict) and rc.is_sha1_lower(it.get("sha1"))]
+            entry_new["exact_revision"] = saved_rev
+            entry_new["exact_saved_count"] = sum(1 for it in m_items if it["sha1"] in sha1s)
+            entry_new["exact_total_items"] = len(m_items)
+            exact_written = True
+        elif (source.get("full_selection") is True and rev == saved_rev
+                and rc.is_int(total) and total >= 0 and len(done) == total):
+            entry_new["exact_revision"] = saved_rev
+            entry_new["exact_saved_count"] = total
+            entry_new["exact_total_items"] = total
+            exact_written = True
+        if not exact_written and (entry_new.get("exact_revision") != saved_rev or sha1s_changed or was_manual_marked):
+            # P1-5：manifest TTL 过期且本次新增了 SHA1（或切换了版本/清除手动标记）无法重证精确交集时，使旧精确计数失效
+            entry_new.pop("exact_revision", None)
+            entry_new.pop("exact_saved_count", None)
+            entry_new.pop("exact_total_items", None)
+        saver_one = getattr(self.gstore, "save_saved_entry", None)
+        if callable(saver_one):
+            saver_one(gid, pid, entry_new, update_sha1s=True)
+        else:
+            saved = self.gstore.load_saved()
+            saved[key] = entry_new
+            self.gstore.save_saved(saved)
         if rec.get("status") != "active" or not rec.get("auto_seed"):
             return
         drive_id = target.get("drive_id")

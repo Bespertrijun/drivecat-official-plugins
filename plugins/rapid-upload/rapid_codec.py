@@ -77,22 +77,35 @@ def _parse_line(text: str) -> Tuple[Optional[Dict[str, Any]], str]:
     }, ""
 
 
-def parse_codes(text: str) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+MAX_PARSE_ERRORS = 200
+MAX_ERROR_RAW_CHARS = 300
+
+
+def parse_codes_detailed(text: str) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], int]:
     """
-    解析多行分享码。
+    解析多行分享码并返回真实错误总数。
 
     空行和 `#` 开头的行跳过；同一路径重复出现时只保留第一条，后面的计为错误"重复条目"；
-    文件路径与其他条目的目录冲突、超过 5000 条也计为错误。
+    文件路径与其他条目的目录冲突、超过 MAX_ITEMS 条也计为错误。错误样本最多保留 MAX_PARSE_ERRORS 条。
 
     Returns:
-        (entries, errors)
+        (entries, errors, total_errors)
         entry: {line, raw, path(目录段列表), name, size, sha1(小写), preid(小写或 "")}
         error: {line, raw, message}
+        total_errors: 实际错误总数（不受 MAX_PARSE_ERRORS 截断影响）
     """
     entries: List[Dict[str, Any]] = []
     errors: List[Dict[str, Any]] = []
+    total_errors = 0
     seen: Dict[str, int] = {}
     dir_prefixes: Dict[str, int] = {}
+
+    def add_error(lineno: int, raw: str, message: str) -> None:
+        nonlocal total_errors
+        total_errors += 1
+        if len(errors) < MAX_PARSE_ERRORS:
+            clipped = raw if len(raw) <= MAX_ERROR_RAW_CHARS else raw[:MAX_ERROR_RAW_CHARS] + "…"
+            errors.append({"line": lineno, "raw": clipped, "message": message})
 
     for lineno, line in enumerate((text or "").splitlines(), start=1):
         raw = line.strip()
@@ -100,33 +113,38 @@ def parse_codes(text: str) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
             continue
         fields, err = _parse_line(raw)
         if fields is None:
-            errors.append({"line": lineno, "raw": raw, "message": err})
+            add_error(lineno, raw, err)
             continue
         full = "/".join(fields["path"] + [fields["name"]])
         if full in seen:
-            errors.append({
-                "line": lineno, "raw": raw,
-                "message": f"重复条目（与第 {seen[full]} 行相同）",
-            })
+            add_error(lineno, raw, f"重复条目（与第 {seen[full]} 行相同）")
             continue
         if full in dir_prefixes:
-            errors.append({"line": lineno, "raw": raw,
-                           "message": f"与第 {dir_prefixes[full]} 行的目录同名"})
+            add_error(lineno, raw, f"与第 {dir_prefixes[full]} 行的目录同名")
             continue
         prefixes = ["/".join(fields["path"][:i]) for i in range(1, len(fields["path"]) + 1)]
         clash = next((p for p in prefixes if p in seen), None)
         if clash is not None:
-            errors.append({"line": lineno, "raw": raw,
-                           "message": f"目录与第 {seen[clash]} 行的文件同名"})
+            add_error(lineno, raw, f"目录与第 {seen[clash]} 行的文件同名")
             continue
         if len(entries) >= MAX_ITEMS:
-            errors.append({"line": lineno, "raw": raw, "message": f"超过单次 {MAX_ITEMS} 条上限"})
+            add_error(lineno, raw, f"超过单次 {MAX_ITEMS} 条上限")
             continue
         seen[full] = lineno
         for p in prefixes:
             dir_prefixes.setdefault(p, lineno)
         entries.append({"line": lineno, "raw": raw, **fields})
 
+    omitted = total_errors - len(errors)
+    if omitted > 0:
+        errors.append({"line": 0, "raw": "", "message": f"另有 {omitted} 条错误已省略"})
+
+    return entries, errors, total_errors
+
+
+def parse_codes(text: str) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+    """解析多行分享码（兼容二元组返回：entries, errors）。"""
+    entries, errors, _ = parse_codes_detailed(text)
     return entries, errors
 
 

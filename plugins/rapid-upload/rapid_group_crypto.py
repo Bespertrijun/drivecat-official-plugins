@@ -335,8 +335,7 @@ def _segment(a: int, b: int) -> str:
     return str(a) if a == b else f"{a}-{b}"
 
 
-def encode_ranges(item_ids: Iterable[Any]) -> str:
-    """把 item_id 集合编码为规范区间串（如 {1,2,3,5,7,8} → "1-3,5,7-8"）。空集合或超过 5000 段时抛错。"""
+def _collapse_spans(item_ids: Iterable[Any]) -> List[Tuple[int, int]]:
     numbers = set()
     for value in item_ids:
         number = value if rc.is_int(value) and 1 <= value <= MAX_ITEM_ID else parse_item_id(value)
@@ -345,7 +344,7 @@ def encode_ranges(item_ids: Iterable[Any]) -> str:
         numbers.add(number)
     if not numbers:
         raise GroupCryptoError("bad_ranges", "保种声明不能为空（什么都不持有时应取消注册）")
-    segments: List[str] = []
+    spans: List[Tuple[int, int]] = []
     start = prev = None
     for number in sorted(numbers):
         if start is None:
@@ -353,12 +352,52 @@ def encode_ranges(item_ids: Iterable[Any]) -> str:
         elif number == prev + 1:
             prev = number
         else:
-            segments.append(_segment(start, prev))
+            spans.append((start, prev))
             start = prev = number
-    segments.append(_segment(start, prev))
-    if len(segments) > MAX_RANGE_SEGMENTS:
+    spans.append((start, prev))
+    return spans
+
+
+def encode_ranges(item_ids: Iterable[Any]) -> str:
+    """把 item_id 集合编码为规范区间串（如 {1,2,3,5,7,8} → "1-3,5,7-8"）。空集合或超过 5000 段时抛错。"""
+    spans = _collapse_spans(item_ids)
+    if len(spans) > MAX_RANGE_SEGMENTS:
         raise GroupCryptoError("bad_ranges", f"保种区间超过 {MAX_RANGE_SEGMENTS} 段")
-    return ",".join(segments)
+    return ",".join(_segment(a, b) for a, b in spans)
+
+
+def encode_ranges_bounded(
+    item_ids: Iterable[Any],
+    *,
+    max_segments: int = MAX_RANGE_SEGMENTS,
+    max_chars: int = MAX_RANGES_CHARS,
+) -> Tuple[str, bool]:
+    """把 item_id 集合编码为满足段数与字节预算的规范区间串，返回 (ranges, truncated)。
+
+    超出 max_segments 或 max_chars 时，按区间覆盖文件数降序优先保留最大连续段，
+    再按起始 ID 升序拼成合法规范串——绝不误报未持有的文件（也不会报 "all"）。"""
+    spans = _collapse_spans(item_ids)
+    if len(spans) <= max_segments:
+        encoded = ",".join(_segment(a, b) for a, b in spans)
+        if len(encoded) <= max_chars:
+            return encoded, False
+    # 优先保留包含文件最多的连续段（相同长度优先靠前段），满足段数与字符预算
+    ranked = sorted(spans, key=lambda s: (-(s[1] - s[0] + 1), s[0]))
+    chosen: List[Tuple[int, int]] = []
+    used_chars = 0
+    for span in ranked:
+        if len(chosen) >= max_segments:
+            break
+        seg = _segment(span[0], span[1])
+        need = len(seg) + (1 if chosen else 0)
+        if used_chars + need > max_chars:
+            continue
+        chosen.append(span)
+        used_chars += need
+    if not chosen:
+        raise GroupCryptoError("bad_ranges", "保种区间无法在帧字节上限内编码")
+    chosen.sort(key=lambda s: s[0])
+    return ",".join(_segment(a, b) for a, b in chosen), True
 
 
 def decode_ranges(text: Any) -> ItemRanges:

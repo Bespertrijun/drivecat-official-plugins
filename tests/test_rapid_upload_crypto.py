@@ -188,7 +188,7 @@ class DecryptGuardTests(unittest.TestCase):
         # gzip 后远小于 2 MiB，若不检查，分享方会生成接收方必然拒绝的清单
         seg = "\U0001F600" * 254
         items = [item(id=str(i), path="/".join([f"{i:04d}" + "\U0001F600" * 250, seg, seg, seg]))
-                 for i in range(rc.MAX_ITEMS)]
+                 for i in range(5000)]
         data = manifest(items=items)
         rc.validate_manifest(data)
         with self.assertRaisesRegex(rc.ManifestError, "16 MiB"):
@@ -227,7 +227,9 @@ class ManifestValidationTests(unittest.TestCase):
         self.bad({k: v for k, v in manifest().items() if k != "title"}, "title")
         self.bad(manifest(created_at="1"))
         self.bad(manifest(items=[]))
-        self.bad(manifest(items=[item(id=str(i), path=f"f{i}") for i in range(5001)]), "items")
+        # 5001 个文件放开后可正常通过校验；超出 MAX_ITEMS（100_000）才拒绝
+        rc.validate_manifest(manifest(items=[item(id=str(i), path=f"f{i}") for i in range(5001)]))
+        self.bad(manifest(items=[item(id=str(i), path=f"f{i}") for i in range(rc.MAX_ITEMS + 1)]), "items")
         self.bad(manifest(items=[item(id="")]))
         self.bad(manifest(items=[item(id="x" * 33)]))
         self.bad(manifest(items=[item(id=1)]))

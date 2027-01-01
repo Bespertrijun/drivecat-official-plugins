@@ -161,12 +161,20 @@ class ShareCreationTests(unittest.IsolatedAsyncioTestCase):
         paths = [i["path"] for i in self.decrypt(share)["items"]]
         self.assertEqual(sorted(paths), ["clash/in.bin", "dups/same.mkv"])
 
+    async def test_over_5000_files_allowed(self):
+        big = self.h.drive_a.add_dir("0", "big_ok")
+        for i in range(5005):
+            self.h.drive_a.add_file(big, f"f{i:05d}", i.to_bytes(4, "big"), in_cloud=False)
+        share_big = await self.create(self.selection(big))
+        self.assertEqual(len(self.decrypt(share_big)["items"]), 5005)
+
     async def test_limits_and_validation(self):
         big = self.h.drive_a.add_dir("0", "big")
-        for i in range(5001):
+        for i in range(25):
             self.h.drive_a.add_file(big, f"f{i:05d}", i.to_bytes(4, "big"), in_cloud=False)
-        resp = await self.create(self.selection(big), expect=400)
-        self.assertIn("5000", resp["detail"])
+        with mock.patch.object(rc, "MAX_ITEMS", 20):
+            resp = await self.create(self.selection(big), expect=400)
+            self.assertIn("20", resp["detail"])
         empty = self.h.drive_a.add_dir("0", "empty")
         resp = await self.create(self.selection(empty), expect=400)
         self.assertIn("没有可分享的文件", resp["detail"])

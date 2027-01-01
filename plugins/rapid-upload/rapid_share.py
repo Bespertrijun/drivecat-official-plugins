@@ -337,12 +337,16 @@ class ShareService:
             raise UserError("没有可分享的文件（目录为空，或文件缺少 SHA1 / pickcode）",
                             extra={"skipped": skipped})
 
-        top_level: List[str] = []
-        for path in [f["path"] for f in files] + empty_dirs:
-            head = path.split("/")[0]
-            if head not in top_level:
-                top_level.append(head)
-        title = (title or "").strip()[:MAX_TITLE_CHARS] or default_title(top_level)
+        title = (title or "").strip()[:MAX_TITLE_CHARS]
+        if not title:
+            top_level: List[str] = []
+            seen_top = set()
+            for path in [f["path"] for f in files] + empty_dirs:
+                head = path.split("/", 1)[0]
+                if head not in seen_top:
+                    seen_top.add(head)
+                    top_level.append(head)
+            title = default_title(top_level)
         now = int(self.clock())
         manifest = {
             "v": 1,

@@ -19,7 +19,7 @@
   找不到 → source_missing = true，停止自动扫描。
 - 首个命中事件后防抖 DEBOUNCE_SECONDS 合批；扫描进行中又收到事件 → 保留新事件批并记待重扫标记（dirty），
   本轮结束后按防抖 / 最小间隔自动补扫，不丢事件。单帖锁内统一执行 MIN_SCAN_INTERVAL、失败时间记录与超限停用：
-  任何一次扫描 / 发布触发 5000 文件、2 MiB 清单等上限 → 永久设置 sync_error 并写告警（手动同步时清除）。
+  任何一次扫描 / 发布触发 100000 文件、2 MiB 清单等上限 → 永久设置 sync_error 并写告警（手动同步时清除）。
 - 事件总线队列满丢事件（dropped 增大）时，把全部可自动同步的连载排一次全量扫描。
 
 接收方（单资源自动追更）：
@@ -40,7 +40,7 @@ from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
 
 import rapid_crypto as rc
 from rapid_common import (
-    DEFAULT_POLL_INTERVAL, HostTooOld, POLL_INTERVALS, UserError, build_watch_entry,
+    DEFAULT_POLL_INTERVAL, HOST_FLAT_MAX_ITEMS, HostTooOld, POLL_INTERVALS, UserError, build_watch_entry,
     chain_items as _chain_items, file_pickcode, file_sha1, host_method, is_auth_error,
     is_list_limit_error, is_rate_limit_error, list_flat_with_ancestors, list_with_ancestors,
     optional_host_method, validate_poll_interval,
@@ -418,6 +418,7 @@ class SyncManager:
         self._drive_poll_locks: Dict[int, asyncio.Lock] = {}   # 锁序最外层：同网盘定时同步严格串行
         self._poll_failures: Dict[Key, int] = {}
         self._poll_retry_due: Dict[Key, float] = {}
+        self._poll_meta_cache: Dict[Key, Tuple[int, int, Dict[str, Any]]] = {}  # A3-2：按 (mtime_ns, size) 缓存调度小摘要
         self._scanning: Set[Key] = set()        # 2.12：正在扫描的帖子
         self._dirty: Set[Key] = set()           # 2.12：扫描期间收到新事件，结束后需要补扫
         self._prepare_gen: Dict[Key, int] = {}  # P2-1：监听刷新代次，防同源根改名时旧 prepare 覆盖新监听
@@ -1920,7 +1921,7 @@ class SyncManager:
         )
 
     def _stop(self, gid: str, pid: str, base_sig: Tuple[Any, ...], exc: UserError, now: int) -> None:
-        """超出 5000 文件 / 2 MiB 等确定性上限或无权限：永久停用自动同步与定时同步（手动同步时清除）并告警。"""
+        """超出 100000 文件 / 2 MiB 等确定性上限或无权限：永久停用自动同步与定时同步（手动同步时清除）并告警。"""
         key = (gid, pid)
         self._retries.pop(key, None)
         self._retry_due.pop(key, None)
@@ -2037,27 +2038,66 @@ class SyncManager:
             except Exception as exc:  # noqa: BLE001
                 self.log.warning(f"[RapidUpload] 连载定时同步轮询异常: {type(exc).__name__}: {exc}")
 
+    @staticmethod
+    def _extract_poll_meta(local: Any) -> Dict[str, Any]:
+        """仅保留定时巡检需要的几十字节标量摘要，绝不在内存常驻数万条 ids 映射。"""
+        if not isinstance(local, dict):
+            return {"pollable": False}
+        return {
+            "pollable": _pollable(local),
+            "drive_id": local.get("drive_id"),
+            "is_series": bool(local.get("is_series")),
+            "poll_interval": _poll_interval(local),
+            "source_missing": bool(local.get("source_missing")),
+            "sync_error": bool(local.get("sync_error")),
+            "selection": bool(local.get("selection")),
+            "last_poll_at": _int(local.get("last_poll_at")),
+            "last_scan_at": _int(local.get("last_scan_at")),
+        }
+
+    def _poll_meta(self, gid: str, pid: str) -> Dict[str, Any]:
+        """A3-2：用单次 os.stat 命中内存摘要缓存，未变化时 0 磁盘读取、0 JSON 解析。"""
+        key = (gid, pid)
+        stat_fn = getattr(self.svc.gstore, "stat_post_file", None)
+        st = stat_fn(gid, SERIES, pid) if callable(stat_fn) else None
+        if st is not None:
+            cached = self._poll_meta_cache.get(key)
+            if cached is not None and cached[0] == st[0] and cached[1] == st[1]:
+                return cached[2]
+        local = self._load(gid, pid)
+        meta = self._extract_poll_meta(local)
+        if st is not None:
+            self._poll_meta_cache[key] = (st[0], st[1], meta)
+        else:
+            self._poll_meta_cache.pop(key, None)
+        return meta
+
     async def _poll_tick(self) -> None:
         if self.closed or not self.poll_supported:
             return
         now = self.svc.clock()
         by_drive: Dict[int, List[Key]] = {}
+        live_keys: Set[Key] = set()
         for gid, rec in list(self.svc.groups.items()):
             if rec.get("status") != "active":
                 continue
             for pid in self.svc.gstore.list_post_files(gid, SERIES):
                 key = (gid, pid)
+                live_keys.add(key)
                 if key in self._scanning:
                     continue
                 wtask = self._watch_retry_tasks.get(key)
                 if wtask is not None and not wtask.done():
                     continue
-                local = self._load(gid, pid)
-                if not _pollable(local):
+                meta = self._poll_meta(gid, pid)
+                if not meta.get("pollable"):
                     continue
-                due = self._poll_due_at(gid, pid, local)
+                due = self._poll_due_at(gid, pid, meta)
                 if due > 0 and now >= due:
-                    by_drive.setdefault(local["drive_id"], []).append(key)
+                    by_drive.setdefault(meta["drive_id"], []).append(key)
+        for stale in list(self._poll_meta_cache):
+            if stale not in live_keys:
+                self._poll_meta_cache.pop(stale, None)
         if not by_drive:
             return
         await asyncio.gather(
@@ -2236,7 +2276,8 @@ class SyncManager:
             scanned_roots: Dict[str, str] = {}
             seen_root_names: Set[str] = set()
             any_multi_page = False
-            flat_cap = max(rc.MAX_ITEMS * 2, 10000)
+            flat_cap = min(max(rc.MAX_ITEMS * 2, 10000), HOST_FLAT_MAX_ITEMS)
+            total_raw_seen = 0
 
             for entry in selection:
                 eid = str(entry["id"]).strip()
@@ -2345,6 +2386,9 @@ class SyncManager:
                         return {"fallback_full": True}
                     if len(raw_files) >= POLL_MULTI_PAGE_THRESHOLD:
                         any_multi_page = True
+                    total_raw_seen += len(raw_files)
+                    if total_raw_seen > flat_cap:
+                        return {"fallback_full": True}
                     scanned_roots[eid] = root_name
                     healthy_dirs.append((eid, parent, root_name, raw_files))
                 elif is_dir:
@@ -2400,6 +2444,9 @@ class SyncManager:
                         )
                     if len(raw_files) >= POLL_MULTI_PAGE_THRESHOLD:
                         any_multi_page = True
+                    total_raw_seen += len(raw_files)
+                    if total_raw_seen > flat_cap:
+                        return {"fallback_full": True}
                     scanned_roots[eid] = root_name
                     healthy_dirs.append((eid, parent, root_name, raw_files))
                 else:
@@ -3514,11 +3561,14 @@ class SyncManager:
         return {s for s in raw if rc.is_sha1_lower(s)}
 
     def set_auto_follow(self, gid: str, pid: str, enabled: bool) -> Dict[str, Any]:
-        key = f"{gid}:{pid}"
-        if self._live_saved_entry(gid, pid) is None:
+        if self._live_saved_entry(gid, pid, include_sha1s=False) is None:
             raise UserError("请先秒存一次这个资源（追更会存到同一个目录），再开启追更", 409)
-        saved = self.svc.gstore.load_saved()
-        entry = saved.get(key)
+        loader_one = getattr(self.svc.gstore, "load_saved_entry", None)
+        entry = (
+            loader_one(gid, pid, include_sha1s=False)
+            if callable(loader_one)
+            else self.svc.gstore.load_saved().get(f"{gid}:{pid}")
+        )
         if not isinstance(entry, dict) or not rc.is_int(entry.get("drive_id")):
             raise UserError("请先秒存一次这个资源（追更会存到同一个目录），再开启追更", 409)
         ledger = getattr(self.svc, "ledger", None)
@@ -3539,27 +3589,50 @@ class SyncManager:
         else:
             entry["auto_follow_disabled"] = True
             entry.pop("pending_revision", None)
-        self.svc.gstore.save_saved(saved)
+        saver_one = getattr(self.svc.gstore, "save_saved_entry", None)
+        if callable(saver_one):
+            saver_one(gid, pid, entry, update_sha1s=False)
+        else:
+            saved = self.svc.gstore.load_saved()
+            saved[f"{gid}:{pid}"] = entry
+            self.svc.gstore.save_saved(saved)
         return {"auto_follow": entry["auto_follow"]}
 
     def _pending_rev(self, gid: str, pid: str) -> int:
-        entry = self.svc.gstore.load_saved().get(f"{gid}:{pid}")
+        loader_one = getattr(self.svc.gstore, "load_saved_entry", None)
+        entry = (
+            loader_one(gid, pid, include_sha1s=False)
+            if callable(loader_one)
+            else self.svc.gstore.load_saved().get(f"{gid}:{pid}")
+        )
         return _int(entry.get("pending_revision")) if isinstance(entry, dict) else 0
 
     def _mark_pending(self, gid: str, pid: str, rev: int) -> None:
         """2.13：持久化每帖最高待追更版本（插件重启后仍会补追）。"""
-        key = f"{gid}:{pid}"
-        saved = self.svc.gstore.load_saved()
-        entry = saved.get(key)
+        loader_one = getattr(self.svc.gstore, "load_saved_entry", None)
+        entry = (
+            loader_one(gid, pid, include_sha1s=False)
+            if callable(loader_one)
+            else self.svc.gstore.load_saved().get(f"{gid}:{pid}")
+        )
         if isinstance(entry, dict) and rev > _int(entry.get("pending_revision")):
             entry["pending_revision"] = rev
-            self.svc.gstore.save_saved(saved)
+            saver_one = getattr(self.svc.gstore, "save_saved_entry", None)
+            if callable(saver_one):
+                saver_one(gid, pid, entry, update_sha1s=False)
+            else:
+                saved = self.svc.gstore.load_saved()
+                saved[f"{gid}:{pid}"] = entry
+                self.svc.gstore.save_saved(saved)
 
     def _settle(self, gid: str, pid: str, handled: int, *, task_id: Optional[str] = None) -> None:
         """本轮追更处理到 handled 版本：清掉不再领先的 pending_revision，记录追更任务。"""
-        key = f"{gid}:{pid}"
-        saved = self.svc.gstore.load_saved()
-        entry = saved.get(key)
+        loader_one = getattr(self.svc.gstore, "load_saved_entry", None)
+        entry = (
+            loader_one(gid, pid, include_sha1s=False)
+            if callable(loader_one)
+            else self.svc.gstore.load_saved().get(f"{gid}:{pid}")
+        )
         if not isinstance(entry, dict):
             return
         if task_id is None:
@@ -3570,19 +3643,39 @@ class SyncManager:
             entry.pop("ignore_cancelled_task", None)
         if _int(entry.get("pending_revision")) <= handled:
             entry.pop("pending_revision", None)
-        self.svc.gstore.save_saved(saved)
+        saver_one = getattr(self.svc.gstore, "save_saved_entry", None)
+        if callable(saver_one):
+            saver_one(gid, pid, entry, update_sha1s=False)
+        else:
+            saved = self.svc.gstore.load_saved()
+            saved[f"{gid}:{pid}"] = entry
+            self.svc.gstore.save_saved(saved)
 
-    def _live_saved_all(self) -> Dict[str, Dict[str, Any]]:
+    def _live_saved_all(self, *, include_sha1s: bool = False) -> Dict[str, Dict[str, Any]]:
         ledger = getattr(self.svc, "ledger", None)
         if ledger is not None and hasattr(ledger, "live_saved"):
-            return ledger.live_saved()
+            try:
+                return ledger.live_saved(include_sha1s=include_sha1s)
+            except TypeError:
+                return ledger.live_saved()
+        loader = getattr(self.svc.gstore, "load_saved_summaries", None)
+        if not include_sha1s and callable(loader):
+            return loader()
         return self.svc.gstore.load_saved()
 
-    def _live_saved_entry(self, gid: str, pid: str) -> Optional[Dict[str, Any]]:
+    def _live_saved_entry(self, gid: str, pid: str, *, include_sha1s: bool = True) -> Optional[Dict[str, Any]]:
         ledger = getattr(self.svc, "ledger", None)
         if ledger is not None and hasattr(ledger, "entry"):
-            return ledger.entry(gid, pid)
-        entry = self.svc.gstore.load_saved().get(f"{gid}:{pid}")
+            try:
+                return ledger.entry(gid, pid, include_sha1s=include_sha1s)
+            except TypeError:
+                return ledger.entry(gid, pid)
+        loader_one = getattr(self.svc.gstore, "load_saved_entry", None)
+        entry = (
+            loader_one(gid, pid, include_sha1s=include_sha1s)
+            if callable(loader_one)
+            else self.svc.gstore.load_saved().get(f"{gid}:{pid}")
+        )
         return entry if isinstance(entry, dict) else None
 
     def _cancelled_follow_rev(self, entry: Dict[str, Any], receiver: Any) -> int:
@@ -3621,12 +3714,22 @@ class SyncManager:
             return False
         if src.get("enable_auto_follow") is not True:
             return False
-        raw_skipped = src.get("skipped_sha1s")
-        if not isinstance(raw_skipped, (list, tuple, set)):
-            return False
-        src_skipped = {s for s in raw_skipped if rc.is_sha1_lower(s)}
-        if not src_skipped:
-            return False
+        # P0-2：外置跳过名单缺失或损坏时保守阻塞自动追更，避免误下载用户明确未勾选的文件
+        if src.get("skipped_sha1s_external") and "skipped_sha1s" not in src:
+            receiver = getattr(self.svc, "receiver", None)
+            if receiver is not None and callable(getattr(receiver, "_hydrate_skipped", None)):
+                receiver._hydrate_skipped(task)
+        skipped_lost = bool(src.get("skipped_sha1s_lost")) or (
+            bool(src.get("skipped_sha1s_external")) and "skipped_sha1s" not in src
+        )
+        src_skipped: Set[str] = set()
+        if not skipped_lost:
+            raw_skipped = src.get("skipped_sha1s")
+            if not isinstance(raw_skipped, (list, tuple, set)):
+                return False
+            src_skipped = {s for s in raw_skipped if rc.is_sha1_lower(s)}
+            if not src_skipped:
+                return False
         groups = getattr(self.svc, "groups", None)
         if isinstance(groups, dict):
             rec = groups.get(sgid)
@@ -3650,6 +3753,18 @@ class SyncManager:
             )
             if not sel_gen_ok:
                 return False
+            if skipped_lost:
+                add_alert = getattr(self.svc, "add_alert", None)
+                if callable(add_alert):
+                    try:
+                        add_alert(
+                            sgid, "skipped_sidecar_lost",
+                            f"资源 {spid} 的跳过文件名单丢失或损坏，已暂停自动追更，请删除该中断任务后重新选择保存",
+                            dedup_key=f"task_skip_lost:{task.get('id')}", post_id=spid,
+                        )
+                    except Exception:  # noqa: BLE001
+                        pass
+                return True
             covered: Set[str] = set()
             for field in ("saved_sha1s", "skipped_sha1s"):
                 vals = entry.get(field)
@@ -3662,7 +3777,7 @@ class SyncManager:
     def _has_active_manual_save(self, receiver: Any, gid: str, pid: str) -> bool:
         """R3-P1-02 / R4-P1-02 / R5-P1-01：同帖存在未落账手动保存时延后自动追更计算，覆盖：
         1) 正在等待 load_manifest() 的手动创建请求（_inflight_manual_saves）；
-        2) 已入队 / 运行中的手动保存任务（queued / running）；
+        2) 已入队 / 运行中 / 终态收尾中的手动保存任务（queued / running / _finalizing）；
         3) 重启或登录失效后仍有效、尚未被新选择覆盖且存在未落账 skipped_sha1s 的可恢复手动任务。"""
         if receiver is None:
             return False
@@ -3672,11 +3787,12 @@ class SyncManager:
         tasks = getattr(receiver, "tasks", None)
         if not isinstance(tasks, dict):
             return False
+        finalizing = getattr(receiver, "_finalizing", ())
         for t in tasks.values():
             if not isinstance(t, dict) or t.get("auto_follow"):
                 continue
             status = t.get("status")
-            if status in ACTIVE:
+            if status in ACTIVE or t.get("id") in finalizing or t.get("group_commit_pending"):
                 src = t.get("source")
                 if (isinstance(src, dict) and src.get("kind") == "group"
                         and src.get("group_id") == gid and src.get("post_id") == pid):
@@ -3768,6 +3884,53 @@ class SyncManager:
             finally:
                 self._following.discard(key)
 
+    def record_cancelled_follow(self, task: Dict[str, Any]) -> None:
+        """P1-2 / R2-P1-03 / R3-P1-03：持久化主动取消追更的版本并清掉同版 pending_revision；
+        由 GroupService._record_saved() 同步调用（写盘失败将向上抛出并保留 group_commit_pending 供重放）。"""
+        if not isinstance(task, dict) or task.get("status") != "cancelled" or not task.get("auto_follow"):
+            return
+        source = task.get("source")
+        if not isinstance(source, dict) or source.get("kind") != "group":
+            return
+        gid, pid, rev = source.get("group_id"), source.get("post_id"), _int(source.get("revision"))
+        if not isinstance(gid, str) or not isinstance(pid, str):
+            return
+        ledger = getattr(self.svc, "ledger", None)
+        if ledger is not None:
+            cur_clear = ledger.clear_gen(gid, pid)
+            src_clear = source.get("clear_gen")
+            if (src_clear is None and cur_clear > 0) or (
+                    src_clear is not None and (not rc.is_int(src_clear) or src_clear != cur_clear)):
+                return
+        loader_one = getattr(self.svc.gstore, "load_saved_entry", None)
+        entry = (
+            loader_one(gid, pid, include_sha1s=False)
+            if callable(loader_one)
+            else self.svc.gstore.load_saved().get(f"{gid}:{pid}")
+        )
+        if isinstance(entry, dict) and entry.get("follow_task_id") == task.get("id"):
+            # P1-2：若用户在此取消任务待落账期间已显式重新开启追更（ignore_cancelled_task == task_id），
+            # 尊重用户最新意图：绝不重新写入 cancelled_follow_revision 或清除 ignore_cancelled_task
+            if entry.get("ignore_cancelled_task") == task.get("id"):
+                return
+            cancelled_up_to = max(rev, _int(entry.get("follow_revision")),
+                                  _int(entry.get("cancelled_follow_revision")))
+            changed = entry.get("cancelled_follow_revision") != cancelled_up_to
+            entry["cancelled_follow_revision"] = cancelled_up_to
+            if entry.pop("ignore_cancelled_task", None) is not None:
+                changed = True
+            if _int(entry.get("pending_revision")) <= cancelled_up_to and "pending_revision" in entry:
+                entry.pop("pending_revision", None)
+                changed = True
+            if changed:
+                saver_one = getattr(self.svc.gstore, "save_saved_entry", None)
+                if callable(saver_one):
+                    saver_one(gid, pid, entry, update_sha1s=False)
+                else:
+                    saved = self.svc.gstore.load_saved()
+                    saved[f"{gid}:{pid}"] = entry
+                    self.svc.gstore.save_saved(saved)
+
     def _on_task_done(self, task: Dict[str, Any], items: List[Dict[str, Any]]) -> None:
         """2.13：群来源任务结束（台账已由 record_saved 更新）：若期间出现了比该任务更新的版本，立即再追一次。"""
         if not isinstance(task, dict):
@@ -3787,28 +3950,22 @@ class SyncManager:
                 return
         status = task.get("status")
         if status == "cancelled":
-            # R2-P1-03 / R3-P1-03：主动取消追更任务时持久化已取消版本并清掉同版 pending_revision，
-            # 阻止重启恢复与 Relay 全量重置重拉同一版本
+            self.record_cancelled_follow(task)
+            # P1-2：若旧取消任务重放时已被后续显式 set_auto_follow(True) 忽略，在解除 pending 后补检待追版本
             if task.get("auto_follow"):
-                key = f"{gid}:{pid}"
-                saved = self.svc.gstore.load_saved()
-                entry = saved.get(key)
-                if isinstance(entry, dict) and entry.get("follow_task_id") == task.get("id"):
-                    cancelled_up_to = max(rev, _int(entry.get("follow_revision")),
-                                          _int(entry.get("cancelled_follow_revision")))
-                    changed = entry.get("cancelled_follow_revision") != cancelled_up_to
-                    entry["cancelled_follow_revision"] = cancelled_up_to
-                    if entry.pop("ignore_cancelled_task", None) is not None:
-                        changed = True
-                    if _int(entry.get("pending_revision")) <= cancelled_up_to and "pending_revision" in entry:
-                        entry.pop("pending_revision", None)
-                        changed = True
-                    if changed:
-                        self.svc.gstore.save_saved(saved)
+                entry = self._live_saved_entry(gid, pid, include_sha1s=False)
+                if (isinstance(entry, dict) and entry.get("auto_follow")
+                        and entry.get("ignore_cancelled_task") == task.get("id")):
+                    want_rev = max(self.svc.known_revision(gid, pid), _int(entry.get("pending_revision")))
+                    if want_rev > _int(entry.get("saved_revision")) and (gid, pid) not in self._following:
+                        try:
+                            self._background(self.on_posts_changed(gid, [pid]))
+                        except RuntimeError:
+                            pass
             return
         if status in ("interrupted", "auth_expired"):
             return
-        entry = self._live_saved_entry(gid, pid)
+        entry = self._live_saved_entry(gid, pid, include_sha1s=False)
         if not isinstance(entry, dict) or not entry.get("auto_follow"):
             return
         receiver = getattr(self.svc, "receiver", None)
@@ -3831,15 +3988,29 @@ class SyncManager:
         entry = self._live_saved_entry(gid, pid)
         if not isinstance(entry, dict) or not entry.get("auto_follow") or not rc.is_int(entry.get("drive_id")):
             return None
+        if entry.get("sidecar_corrupt"):
+            self.log.warning(f"[RapidUpload] 群 {gid} 资源 {pid} 的台账旁路文件损坏或缺失，已暂停自动追更")
+            add_alert = getattr(self.svc, "add_alert", None)
+            if callable(add_alert):
+                try:
+                    add_alert(
+                        gid, "saved_sidecar_corrupt",
+                        f"资源 {pid} 的已存/跳过名单旁路文件缺失或校验失败，已暂停自动追更，请检查或重新保存",
+                        dedup_key=f"saved_corrupt:{pid}", post_id=pid,
+                    )
+                except Exception:  # noqa: BLE001
+                    pass
+            return None
         if self._has_active_manual_save(receiver, gid, pid):
             # R3-P1-02：同帖有未落账手动保存任务（可能含部分勾选跳过名单），先记 pending 等其落账后再按最新台账重算
             want_rev = max(self.svc.known_revision(gid, pid), _int(entry.get("pending_revision")))
             if want_rev > max(_int(entry.get("saved_revision")), self._cancelled_follow_rev(entry, receiver)):
                 self._mark_pending(gid, pid, want_rev)
             return None
+        finalizing = getattr(receiver, "_finalizing", ())
         old_tid = entry.get("follow_task_id")
         old = receiver.tasks.get(old_tid) if isinstance(old_tid, str) else None
-        if old is not None and old.get("status") in ACTIVE:
+        if old is not None and (old.get("status") in ACTIVE or old_tid in finalizing or old.get("group_commit_pending")):
             # R2-P1-03：仅当已知最新 revision 严格高于在途追更任务版本时才写 pending_revision，避免同版冗余 pending
             in_flight_rev = max(_int(entry.get("follow_revision")), _int((old.get("source") or {}).get("revision")))
             want_rev = self.svc.known_revision(gid, pid)
@@ -3860,6 +4031,19 @@ class SyncManager:
         entry = self._live_saved_entry(gid, pid)
         if not isinstance(entry, dict) or not entry.get("auto_follow") or not rc.is_int(entry.get("drive_id")):
             return None
+        if entry.get("sidecar_corrupt"):
+            self.log.warning(f"[RapidUpload] 群 {gid} 资源 {pid} 的台账旁路文件损坏或缺失，已暂停自动追更")
+            add_alert = getattr(self.svc, "add_alert", None)
+            if callable(add_alert):
+                try:
+                    add_alert(
+                        gid, "saved_sidecar_corrupt",
+                        f"资源 {pid} 的已存/跳过名单旁路文件缺失或校验失败，已暂停自动追更，请检查或重新保存",
+                        dedup_key=f"saved_corrupt:{pid}", post_id=pid,
+                    )
+                except Exception:  # noqa: BLE001
+                    pass
+            return None
         skip_up_to = max(_int(entry.get("saved_revision")), self._cancelled_follow_rev(entry, receiver))
         if _int(info.get("revision")) <= skip_up_to:
             return None
@@ -3870,7 +4054,7 @@ class SyncManager:
             return None
         old_tid = entry.get("follow_task_id")
         old = receiver.tasks.get(old_tid) if isinstance(old_tid, str) else None
-        if old is not None and old.get("status") in ACTIVE:
+        if old is not None and (old.get("status") in ACTIVE or old_tid in finalizing or old.get("group_commit_pending")):
             in_flight_rev = max(_int(entry.get("follow_revision")), _int((old.get("source") or {}).get("revision")))
             want_rev = max(self.svc.known_revision(gid, pid), _int(info.get("revision")))
             if want_rev > in_flight_rev:
@@ -3885,25 +4069,88 @@ class SyncManager:
             return info["revision"]
         if old is not None:
             try:
-                receiver.delete(old_tid)       # 同一资源只保留一条追更记录
+                if callable(getattr(receiver, "delete_async", None)):
+                    await receiver.delete_async(old_tid)       # 同一资源只保留一条追更记录
+                else:
+                    receiver.delete(old_tid)
             except UserError:
                 pass
+            # P0-R5：await delete_async 期间用户可能发起手动部分保存、更换目标目录或更新台账，
+            # 必须重新核对群状态/身份/台账/手动任务并按最新台账重算 new_ids 与目标目录
+            if self.closed or (self.svc.groups.get(gid) or {}).get("status") != "active":
+                return None
+            if ident_snap is not None and self.svc.identity_snapshot(gid) != ident_snap:
+                return None
+            if ledger is not None and ledger.clear_gen(gid, pid) != clear_gen_before:
+                return None
+            entry = self._live_saved_entry(gid, pid)
+            if not isinstance(entry, dict) or not entry.get("auto_follow") or not rc.is_int(entry.get("drive_id")):
+                return None
+            if entry.get("sidecar_corrupt"):
+                self.log.warning(f"[RapidUpload] 群 {gid} 资源 {pid} 的台账旁路文件损坏或缺失，已暂停自动追更")
+                return None
+            skip_up_to = max(_int(entry.get("saved_revision")), self._cancelled_follow_rev(entry, receiver))
+            if _int(info.get("revision")) <= skip_up_to:
+                return None
+            if self._has_active_manual_save(receiver, gid, pid):
+                want_rev = max(self.svc.known_revision(gid, pid), _int(info.get("revision")))
+                if want_rev > skip_up_to:
+                    self._mark_pending(gid, pid, want_rev)
+                return None
+            old_tid2 = entry.get("follow_task_id")
+            old2 = receiver.tasks.get(old_tid2) if isinstance(old_tid2, str) else None
+            if old2 is not None and (old2.get("status") in ACTIVE or old_tid2 in finalizing or old2.get("group_commit_pending")):
+                in_flight_rev = max(_int(entry.get("follow_revision")), _int((old2.get("source") or {}).get("revision")))
+                want_rev = max(self.svc.known_revision(gid, pid), _int(info.get("revision")))
+                if want_rev > in_flight_rev:
+                    self._mark_pending(gid, pid, want_rev)
+                return None
+            seen = self._sha1_set(entry.get("saved_sha1s"), f"{key}.saved_sha1s")
+            skipped = self._sha1_set(entry.get("skipped_sha1s"), f"{key}.skipped_sha1s")
+            ignored = seen | skipped
+            new_ids = [i["id"] for i in manifest["items"] if i["sha1"] not in ignored]
+            if not new_ids:
+                self._settle(gid, pid, info["revision"])
+                return info["revision"]
+        target_snap = (
+            entry["drive_id"],
+            entry.get("parent_id", "0"),
+            entry.get("target_label", ""),
+            _int(entry.get("skipped_gen")),
+        )
         task = await receiver.create_group_task(
             group_id=gid, post_id=pid, drive_id=entry["drive_id"], parent_id=entry.get("parent_id", "0"),
             target_label=entry.get("target_label", ""), selected_item_ids=new_ids,
             preloaded=(info, manifest), auto_follow=True)
-        # 若 create_group_task 期间追更被关闭、台账被清除或群状态变化，立刻撤销刚入队的自动任务
-        cur_entry = self._live_saved_entry(gid, pid)
+        # 若 create_group_task 期间追更被关闭、台账被清除、手动保存介入或目标/选择代次变化，立刻撤销刚入队的自动任务
+        cur_entry = self._live_saved_entry(gid, pid, include_sha1s=False)
+        manual_started = self._has_active_manual_save(receiver, gid, pid)
+        cur_target = (
+            cur_entry.get("drive_id"),
+            cur_entry.get("parent_id", "0"),
+            cur_entry.get("target_label", ""),
+            _int(cur_entry.get("skipped_gen")),
+        ) if isinstance(cur_entry, dict) else None
         if (self.closed or (self.svc.groups.get(gid) or {}).get("status") != "active"
                 or (ident_snap is not None and self.svc.identity_snapshot(gid) != ident_snap)
                 or (ledger is not None and ledger.clear_gen(gid, pid) != clear_gen_before)
-                or not isinstance(cur_entry, dict) or not cur_entry.get("auto_follow")):
+                or not isinstance(cur_entry, dict) or not cur_entry.get("auto_follow")
+                or cur_entry.get("sidecar_corrupt")
+                or manual_started or cur_target != target_snap):
             cancel_fn = getattr(receiver, "cancel", None)
             if callable(cancel_fn) and isinstance(task, dict) and isinstance(task.get("id"), str):
                 try:
                     await cancel_fn(task["id"])
                 except Exception:  # noqa: BLE001
                     pass
+            if (isinstance(cur_entry, dict) and cur_entry.get("auto_follow") and not cur_entry.get("sidecar_corrupt")
+                    and not self.closed and (self.svc.groups.get(gid) or {}).get("status") == "active"
+                    and (ident_snap is None or self.svc.identity_snapshot(gid) == ident_snap)
+                    and (ledger is None or ledger.clear_gen(gid, pid) == clear_gen_before)):
+                cur_skip = max(_int(cur_entry.get("saved_revision")), self._cancelled_follow_rev(cur_entry, receiver))
+                want_rev = max(self.svc.known_revision(gid, pid), _int(info.get("revision")))
+                if want_rev > cur_skip:
+                    self._mark_pending(gid, pid, want_rev)
             return None
         self._settle(gid, pid, info["revision"], task_id=task["id"])
         self.log.info(f"[RapidUpload] 群 {gid} 资源 {pid} 有新版本 r{info['revision']}，"
