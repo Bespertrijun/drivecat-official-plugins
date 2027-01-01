@@ -143,11 +143,6 @@ input[type="text"] {
   transition: border-color 0.15s ease, box-shadow 0.15s ease, background-color 0.2s ease;
 }
 input[type="text"]::placeholder { color: var(--dc-text-tertiary); }
-input[type="text"]:focus {
-  border-color: var(--dc-primary);
-  box-shadow: 0 0 0 2px rgba(99, 102, 241, 0.2);
-  box-shadow: 0 0 0 2px color-mix(in srgb, var(--dc-primary) 22%, transparent);
-}
 
 input[readonly] {
   font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
@@ -160,6 +155,12 @@ input[readonly] {
 }
 [data-theme="light"] input[readonly] {
   background: var(--dc-bg-input, var(--dc-bg-elevated));
+}
+input[type="text"]:focus,
+[data-theme="light"] input[type="text"]:focus {
+  border-color: var(--dc-primary);
+  box-shadow: 0 0 0 2px rgba(99, 102, 241, 0.2);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--dc-primary) 22%, transparent);
 }
 
 .copy-row { display: flex; gap: 8px; }

@@ -160,11 +160,13 @@ test('host.theme 与同源父窗口 data-theme 切换实时同步 CSS 变量', (
     },
   }
   let observerCb = null
+  let observerCount = 0
   class FakeMutationObserver {
-    constructor(cb) { observerCb = cb }
+    constructor(cb) { observerCb = cb; observerCount++ }
     observe() {}
     disconnect() { observerCb = null }
   }
+  const winListeners = {}
   const parentRoot = { getAttribute: (k) => (k === 'data-theme' ? parentTheme : null) }
   const parent = {
     postMessage() {},
@@ -175,13 +177,20 @@ test('host.theme 与同源父窗口 data-theme 切换实时同步 CSS 变量', (
     location: { origin: 'http://host' },
     parent,
     MutationObserver: FakeMutationObserver,
-    addEventListener: (type, fn) => { if (type === 'message') listeners.push(fn) },
+    addEventListener: (type, fn) => {
+      if (type === 'message') listeners.push(fn)
+      ;(winListeners[type] = winListeners[type] || []).push(fn)
+    },
   }
   vm.runInNewContext(SDK, {
     window: win,
     document: {
       documentElement: {
-        style: { setProperty: (k, v) => { childProps[k] = v } },
+        getAttribute: (k) => childAttrs[k] || null,
+        style: {
+          getPropertyValue: (k) => childProps[k] || '',
+          setProperty: (k, v) => { childProps[k] = v },
+        },
         setAttribute: (k, v) => { childAttrs[k] = v },
       },
     },
@@ -196,12 +205,13 @@ test('host.theme 与同源父窗口 data-theme 切换实时同步 CSS 变量', (
   assert.equal(childProps['--dc-bg-input'], '#16162b')
   assert.equal(childProps['--dc-bg-surface'], '#0f0f1a')
 
-  // 即使旧版宿主 host.init 错传 theme: 'light'，仍以父窗口真实 data-theme 为准
+  // 即使旧版宿主 host.init 错传 theme: 'light'，仍以父窗口真实 data-theme 为准；非 --dc-* 属性会被忽略
   listeners.forEach((fn) => fn({
     source: parent,
-    data: { protocol: 'drivecat.plugin.v1', type: 'host.init', payload: { token: 'T0', theme: 'light', cssVars: { '--dc-bg-card': '#1a1a2e' }, context: {} } },
+    data: { protocol: 'drivecat.plugin.v1', type: 'host.init', payload: { token: 'T0', theme: 'light', cssVars: { '--dc-bg-card': '#1a1a2e', display: 'none' }, context: {} } },
   }))
   assert.equal(childAttrs['data-theme'], 'dark')
+  assert.equal(childProps.display, undefined)
 
   // 父窗口切换为浅色时，MutationObserver 实时同步到 iframe
   parentTheme = 'light'
@@ -221,4 +231,13 @@ test('host.theme 与同源父窗口 data-theme 切换实时同步 CSS 变量', (
   assert.equal(childAttrs['data-theme'], 'dark')
   assert.equal(childProps['--dc-primary'], '#6366f1')
   assert.equal(childProps['--dc-bg-card'], '#1a1a2e')
+
+  // pagehide 断开监听后，pageshow（BFCache 恢复）重新同步并恢复监听
+  winListeners.pagehide.forEach((fn) => fn())
+  assert.equal(observerCb, null)
+  parentTheme = 'light'
+  winListeners.pageshow.forEach((fn) => fn())
+  assert.equal(childAttrs['data-theme'], 'light')
+  assert.ok(observerCb)
+  assert.equal(observerCount, 2)
 })

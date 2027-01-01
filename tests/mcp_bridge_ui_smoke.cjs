@@ -218,31 +218,40 @@ async function until(expression) {
   assert.equal(puts().length, 0)
   assert.equal(await evaluate(`document.querySelector('${k1Selector}').classList.contains('dirty')`), true)
 
-  // 确认后一次 PUT 保存全部变更
+  // 确认后一次 PUT 只提交发生变化的最小 diff，不发送未修改字段
   await evaluate(`window.__answer = true; document.querySelector('${k1Save}').click()`)
   await until(`window.__toasts.some(t => t.type === 'success') && !document.querySelector('${k1Selector}').classList.contains('dirty')`)
   assert.deepEqual(puts(), [{
-    tiers: { read: true, organize: true, control: false, delete: false, plugin_read: true, plugin_control: true },
+    tiers: { organize: true, plugin_read: true, plugin_control: true },
     events: false,
   }])
   assert.equal(await evaluate(`document.querySelector('${k1Selector}').classList.contains('dirty')`), false)
 
-  // 取消「查看插件」联动取消「控制插件」并保存
+  // 取消「查看插件」联动取消「控制插件」并保存（仅提交变更的两个插件档）
   await evaluate(`document.querySelector('${k1Selector} input[data-tier=plugin_read]').click()`)
   assert.equal(await evaluate(k1Tiers), 'false,false')
   await evaluate(`document.querySelector('${k1Save}').click()`)
   await until(`!document.querySelector('${k1Selector}').classList.contains('dirty')`)
   assert.deepEqual(puts()[1], {
-    tiers: { read: true, organize: true, control: false, delete: false, plugin_read: false, plugin_control: false },
-    events: false,
+    tiers: { plugin_read: false, plugin_control: false },
   })
 
-  // 未保存草稿在点击「停用」后依然保留
+  // 并发撤销回归：服务端已被另一标签页撤销 organize，本页只勾 control 点保存，绝不能把 organize 重新写回 true
+  state.keys[0].tiers.organize = false
   await evaluate(`document.querySelector('${k1Selector} input[data-tier=control]').click()`)
+  await evaluate(`document.querySelector('${k1Save}').click()`)
+  await until(`!document.querySelector('${k1Selector}').classList.contains('dirty')`)
+  assert.deepEqual(puts()[2], { tiers: { control: true } })
+  assert.equal(state.keys[0].tiers.organize, false)
+  assert.equal(state.keys[0].tiers.control, true)
+  assert.equal(await evaluate(`document.querySelector('${k1Selector} input[data-tier=organize]').checked`), false)
+
+  // 未保存草稿在点击「停用」后依然保留
+  await evaluate(`document.querySelector('${k1Selector} input[data-tier=organize]').click()`)
   assert.equal(await evaluate(`document.querySelector('${k1Save}').disabled`), false)
   await evaluate(`document.querySelector('${k1Selector} button[data-action="toggle"]').click()`)
   await until(`document.querySelector('${k1Selector}').classList.contains('disabled')`)
-  assert.equal(await evaluate(`document.querySelector('${k1Selector} input[data-tier=control]').checked`), true)
+  assert.equal(await evaluate(`document.querySelector('${k1Selector} input[data-tier=organize]').checked`), true)
   assert.equal(await evaluate(`document.querySelector('${k1Save}').disabled`), false)
   await evaluate(`document.querySelector('${k1Reset}').click()`)
 
@@ -288,6 +297,11 @@ async function until(expression) {
   } }, '*')`)
   await until(`document.documentElement.getAttribute('data-theme') === 'light' && getComputedStyle(document.querySelector('.card')).backgroundColor === 'rgb(255, 255, 255)'`)
   const lightColors = await readThemeColors()
+  // 浅色模式下输入框 focus 边框应显示 --dc-primary，不被浅色规则覆盖（等待 150ms transition 完成）
+  await command('Emulation.setFocusEmulationEnabled', { enabled: true })
+  await evaluate(`document.getElementById('new-key-name').focus()`)
+  await until(`getComputedStyle(document.getElementById('new-key-name')).borderTopColor === 'rgb(18, 52, 86)'`)
+  await evaluate(`document.getElementById('new-key-name').blur()`)
   await evaluate(`window.postMessage({ protocol: 'drivecat.plugin.v1', type: 'host.theme', payload: {
     theme: 'dark',
     cssVars: {

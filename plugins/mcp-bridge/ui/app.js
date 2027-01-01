@@ -157,10 +157,28 @@
     return null
   }
 
+  function buildKeyPatch(saved, draft) {
+    if (!saved || !draft) return null
+    var tiers = {}
+    var hasTier = false
+    TIER_ORDER.forEach(function (t) {
+      var next = !!draft.tiers[t]
+      var prev = !!(saved.tiers && saved.tiers[t])
+      if (next !== prev) {
+        tiers[t] = next
+        hasTier = true
+      }
+    })
+    if (tiers.plugin_control === true) tiers.plugin_read = true
+    if (tiers.plugin_read === false) tiers.plugin_control = false
+    var patch = {}
+    if (hasTier) patch.tiers = tiers
+    if (!!draft.events !== !!saved.events) patch.events = !!draft.events
+    return (hasTier || patch.events !== undefined) ? patch : null
+  }
+
   function draftDiffers(key, draft) {
-    if (!key || !draft) return false
-    if (!!draft.events !== !!key.events) return true
-    return TIER_ORDER.some(function (t) { return !!draft.tiers[t] !== !!(key.tiers && key.tiers[t]) })
+    return !!buildKeyPatch(key, draft)
   }
 
   function getDraft(key) {
@@ -268,21 +286,19 @@
       saveBtn.addEventListener('click', function () {
         var saved = findKey(key.id) || key
         var d = keyDrafts[key.id]
-        if (!d || !draftDiffers(saved, d)) return
+        var patch = buildKeyPatch(saved, d)
+        if (!patch) return
         var risky = ['delete', 'plugin_control']
         for (var i = 0; i < risky.length; i++) {
           var t = risky[i]
-          if (d.tiers[t] && !(saved.tiers && saved.tiers[t]) && !window.confirm(TIER_CONFIRM[t])) return
+          if (patch.tiers && patch.tiers[t] === true && !(saved.tiers && saved.tiers[t]) && !window.confirm(TIER_CONFIRM[t])) return
         }
         saveBtn.disabled = true
         resetBtn.disabled = true
         saveBtn.textContent = '保存中…'
         TIER_ORDER.forEach(function (t) { if (tierInputs[t]) tierInputs[t].disabled = true })
         ev.disabled = true
-        request('PUT', '/admin/keys/' + encodeURIComponent(saved.id), {
-          tiers: cloneTiers(d.tiers),
-          events: !!d.events,
-        }).then(function (res) {
+        request('PUT', '/admin/keys/' + encodeURIComponent(saved.id), patch).then(function (res) {
           state.keys = state.keys.map(function (k) { return k.id === res.key.id ? res.key : k })
           delete keyDrafts[res.key.id]
           DriveCat.toast('已保存「' + res.key.name + '」', 'success')

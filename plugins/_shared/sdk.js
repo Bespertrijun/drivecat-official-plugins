@@ -42,6 +42,22 @@
     '--dc-error', '--dc-success', '--dc-warning', '--dc-info',
   ]
   var _parentThemeObserver = null
+  var _themeLifecycleBound = false
+
+  function _setCssVar(root, name, value) {
+    if (typeof name !== 'string' || name.slice(0, 5) !== '--dc-') return
+    if (typeof value !== 'string') return
+    var next = value.trim()
+    if (!next) return
+    if (root.style.getPropertyValue && root.style.getPropertyValue(name).trim() === next) return
+    root.style.setProperty(name, next)
+  }
+
+  function _setThemeAttr(root, theme) {
+    if (theme !== 'dark' && theme !== 'light') return
+    if (root.getAttribute && root.getAttribute('data-theme') === theme) return
+    root.setAttribute('data-theme', theme)
+  }
 
   function _applyThemePayload(payload) {
     if (!payload) return
@@ -50,13 +66,11 @@
     if (cssVars) {
       for (var key in cssVars) {
         if (Object.prototype.hasOwnProperty.call(cssVars, key)) {
-          root.style.setProperty(key, cssVars[key])
+          _setCssVar(root, key, cssVars[key])
         }
       }
     }
-    if (payload.theme === 'dark' || payload.theme === 'light') {
-      root.setAttribute('data-theme', payload.theme)
-    }
+    _setThemeAttr(root, payload.theme)
   }
 
   // 同源宿主主题同步：补齐宿主未通过 host.init 注入的变量（如 --dc-bg-input / --dc-bg-base），
@@ -70,9 +84,7 @@
       var root = document.documentElement
 
       var parentTheme = parentRoot.getAttribute ? parentRoot.getAttribute('data-theme') : ''
-      if (parentTheme === 'dark' || parentTheme === 'light') {
-        root.setAttribute('data-theme', parentTheme)
-      }
+      _setThemeAttr(root, parentTheme)
 
       if (typeof window.parent.getComputedStyle === 'function') {
         var style = window.parent.getComputedStyle(parentRoot)
@@ -83,14 +95,14 @@
           var val = style.getPropertyValue(name)
           if (val) val = val.trim()
           if (val) {
-            root.style.setProperty(name, val)
+            _setCssVar(root, name, val)
             if (name === '--dc-bg-surface') hasSurface = true
             if (name === '--dc-bg-base') baseBg = val
           }
         }
         // 主仓未定义 --dc-bg-surface 时回退到 --dc-bg-base，避免旧插件残留亮色默认值
         if (!hasSurface && baseBg) {
-          root.style.setProperty('--dc-bg-surface', baseBg)
+          _setCssVar(root, '--dc-bg-surface', baseBg)
         }
       }
     } catch (_) {}
@@ -107,14 +119,19 @@
       _parentThemeObserver = new Observer(function () { _syncFromParent() })
       _parentThemeObserver.observe(parentDoc.documentElement, {
         attributes: true,
-        attributeFilter: ['data-theme', 'class', 'style'],
+        attributeFilter: ['data-theme', 'class'],
       })
-      if (typeof window.addEventListener === 'function') {
+      if (!_themeLifecycleBound && typeof window.addEventListener === 'function') {
+        _themeLifecycleBound = true
         window.addEventListener('pagehide', function () {
           if (_parentThemeObserver) {
             _parentThemeObserver.disconnect()
             _parentThemeObserver = null
           }
+        })
+        window.addEventListener('pageshow', function () {
+          _syncFromParent()
+          _watchParentTheme()
         })
       }
     } catch (_) {}
