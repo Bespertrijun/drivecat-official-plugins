@@ -23,6 +23,7 @@
   var searchTimer = null
   var S = {
     groups: [], gid: null, view: 'posts', posts: [], keyword: '', hideSaved: false, author: '', onlineOnly: false,
+    sort: 'default', openPanel: null,
     authors: null, pickers: {}, claimPickers: {}, trees: {}, defaultPicker: null, defaultPickerOpen: false,
     localBusy: false, localSeq: 0, localOpByGid: Object.create(null), alerts: null, info: null,
     vseq: 0, pseq: 0, seriesSupported: false, pollSupported: false,
@@ -164,36 +165,40 @@
 
   // ── 骨架 / 群列表 ──
 
+  function panelCard(id, title, body) {
+    return '<div class="card g-drawer hidden" id="' + id + '">' +
+      '<div class="card-head"><span class="card-title">' + title + '</span>' +
+      '<button class="btn small g-panel-close" data-g="panel-close">收起</button></div>' +
+      body + '</div>'
+  }
+
   function skeleton() {
     root.innerHTML =
       '<div class="card-head"><div style="flex:1"><h2>群组</h2>' +
       '<p class="hint">端到端加密的秒传群：群资料、资源卡片和文件清单只在成员本机解密，Relay 只存密文。' +
       '保种与远程秒存需要本机 DriveCat 保持运行。</p></div>' +
-      '<button class="btn small" data-g="reload">刷新</button></div>' +
+      '<div class="row g-head-actions">' +
+      '<button class="btn small" data-g="panel" data-panel="create">+ 建群</button>' +
+      '<button class="btn small" data-g="panel" data-panel="join">加群</button>' +
+      '<button class="btn small" data-g="panel" data-panel="backup">凭证备份</button>' +
+      '<button class="btn small" data-g="reload">刷新</button></div></div>' +
       '<div id="g-list"></div>' +
-      '<div id="g-detail" class="hidden">' +
-      '<div class="notice hidden" id="g-ann"></div>' +
-      '<div class="notice hidden" id="g-alerts"></div>' +
-      '<div class="tabs" id="g-views"><button class="tab" data-view="posts">资源</button>' +
-      '<button class="tab" data-view="members">成员与邀请</button><button class="tab" data-view="seeds">我的保种</button><button class="tab" data-view="settings">群设置</button></div>' +
-      '<div class="msg" id="g-msg"></div><div id="g-body"></div></div>' +
-      '<div id="g-dlg" class="hidden"></div>' +
-      '<div class="grid2" style="margin-top:12px">' +
-      card('建群', field('群名称（最多 ' + LIM.gname + ' 字）', input('gc-name', '', ' maxlength="' + LIM.gname + '"')) +
+      '<div id="g-manage" class="hidden">' +
+      panelCard('g-panel-create', '建群',
+        field('群名称（最多 ' + LIM.gname + ' 字）', input('gc-name', '', ' maxlength="' + LIM.gname + '"')) +
         field('我的昵称（最多 ' + LIM.nick + ' 字）', input('gc-nick', '', ' maxlength="' + LIM.nick + '"')) +
         field('简介（可选）', input('gc-desc', '', ' maxlength="' + LIM.gdesc + '"')) +
         field('建群口令（Relay 要求时填写，填一次会记住）', input('gc-token', '', ' autocomplete="off"')) +
         '<p class="hint" style="margin-bottom:0">建群前请了解信任边界：</p>' + TRUST +
         '<div class="row end"><button class="btn primary" data-g="create">建群</button></div><div class="msg" id="gc-msg"></div>') +
-      card('加群', field('邀请链接', '<textarea id="gj-text" rows="3" placeholder="https://relay…/g/…#i=…&amp;k=… 或 dc115g://…"></textarea>') +
+      panelCard('g-panel-join', '加群',
+        field('邀请链接', '<textarea id="gj-text" rows="3" placeholder="https://relay…/g/…#i=…&amp;k=… 或 dc115g://…"></textarea>') +
         field('我的昵称（最多 ' + LIM.nick + ' 字）', input('gj-nick', '', ' maxlength="' + LIM.nick + '"')) +
         field('申请备注（可选）', input('gj-note', '', ' maxlength="' + LIM.note + '"')) +
         '<p class="hint" style="margin-bottom:0">加群前请了解信任边界：</p>' + TRUST +
         '<div class="row end"><button class="btn primary" data-g="join">加入</button></div><div class="msg" id="gj-msg"></div>') +
-      '</div>' +
-      '<div style="margin-top:12px">' +
-      card('群凭证加密备份（防卸载 / 换机丢群主身份）',
-        '<p class="hint">群密钥与成员凭证只保存在本机。导出时用你的口令加密，导入后自动恢复群列表与 Relay 连接。</p>' +
+      panelCard('g-panel-backup', '群凭证加密备份（防卸载 / 换机丢群主身份）',
+        '<p class="hint" style="margin-top:6px">群密钥与成员凭证只保存在本机。导出时用你的口令加密，导入后自动恢复群列表与 Relay 连接。</p>' +
         field('备份口令（至少 8 个字符）', '<input type="password" id="gb-pass" autocomplete="off" placeholder="导出 / 导入共用此处口令">') +
         '<div class="row">' +
         '<button class="btn" data-g="backup-export">导出加密备份</button>' +
@@ -203,7 +208,33 @@
         field('加密备份内容（导出结果可复制保存，导入时粘贴到此处）', '<textarea id="gb-text" rows="4" class="mono" placeholder=\'{"format":"dc115g-backup-v1",…}\'></textarea>') +
         '<div class="row end"><button class="btn small" data-g="backup-copy">复制备份</button></div>' +
         '<div class="msg" id="gb-msg"></div>') +
-      '</div>'
+      '</div>' +
+      '<div id="g-detail" class="hidden">' +
+      '<div class="notice hidden" id="g-ann"></div>' +
+      '<div class="notice hidden" id="g-alerts"></div>' +
+      '<div class="tabs" id="g-views"><button class="tab" data-view="posts">资源</button>' +
+      '<button class="tab" data-view="members">成员与邀请</button><button class="tab" data-view="seeds">我的保种</button><button class="tab" data-view="settings">群设置</button></div>' +
+      '<div class="msg" id="g-msg"></div><div id="g-body"></div></div>' +
+      '<div id="g-dlg" class="hidden"></div>'
+  }
+
+  function syncPanels() {
+    var wrap = $('#g-manage', root)
+    if (!wrap) return
+    var onboard = !S.openPanel && !S.groups.length
+    var showCreate = onboard || S.openPanel === 'create'
+    var showJoin = onboard || S.openPanel === 'join'
+    var showBackup = S.openPanel === 'backup'
+    wrap.classList.toggle('hidden', !(showCreate || showJoin || showBackup))
+    wrap.classList.toggle('grid2', onboard)
+    $('#g-panel-create', root).classList.toggle('hidden', !showCreate)
+    $('#g-panel-join', root).classList.toggle('hidden', !showJoin)
+    $('#g-panel-backup', root).classList.toggle('hidden', !showBackup)
+    RU.$all('.g-panel-close', wrap).forEach(function (b) { b.classList.toggle('hidden', onboard) })
+    RU.$all('[data-g="panel"]', root).forEach(function (b) {
+      b.classList.toggle('primary', b.getAttribute('data-panel') === S.openPanel)
+    })
+    DriveCat.resize()
   }
 
   function count(v) { var n = Number(v); return isFinite(n) && n > 0 ? Math.floor(n) : 0 }
@@ -232,7 +263,8 @@
   function renderList() {
     $('#g-list', root).innerHTML = S.groups.length
       ? '<div class="row">' + S.groups.map(groupChip).join('') + '</div>'
-      : '<div class="empty-state">还没有加入任何群。在下面建群，或粘贴群友发给你的邀请链接加入。</div>'
+      : '<div class="empty-state">还没有加入任何群。在下方建群，或粘贴群友发给你的邀请链接加入。</div>'
+    syncPanels()
   }
 
   function loadGroups() {
@@ -367,12 +399,12 @@
     var btns = postBtnsHtml(p)
     return '<div class="card" data-post="' + esc(p.post_id) + '">' +
       '<div class="card-head"><span class="card-title">#' + esc(p.seq) + ' ' + esc(c.title || '（无标题）') + '</span>' + savedBadge(s) +
+      (s.auto_follow ? '<span class="badge follow" data-follow-tag>追更中</span>' : '') +
       (seeders ? '<span class="badge ok">' + esc(seeders) + ' 人在线保种</span>' : '<span class="badge warn">暂无在线保种</span>') +
       (reports ? '<span class="badge err">' + esc(reports) + ' 人标记失效</span>' : '') + '</div>' +
       '<div class="meta"><span>' + esc(count(c.file_count)) + ' 个文件 · ' + esc(RU.fmtSize(count(c.total_size))) + '</span>' +
       '<span>r' + esc(p.revision) + '</span><span>更新于 ' + esc(RU.fmtTime(p.updated_at)) + '</span>' +
-      (saved && s.target_label ? '<span data-saved-target>上次存到 ' + esc(s.target_label) + '</span>' : '') +
-      (s.auto_follow ? '<span data-follow-tag>追更中</span>' : '') + '</div>' +
+      (saved && s.target_label ? '<span data-saved-target>上次存到 ' + esc(s.target_label) + '</span>' : '') + '</div>' +
       (tags ? '<div class="meta">' + tags + '</div>' : '') +
       (c.description ? '<div class="hint">' + esc(c.description) + '</div>' : '') +
       (files.length ? '<div class="meta" data-matched>命中文件：' + files.map(function (f) {
@@ -385,6 +417,38 @@
   function match(p) { return !(S.hideSaved && savedStatus(p.saved) === 'complete') }
   function filtering() { return !!(S.keyword || S.author || S.onlineOnly) }
 
+  var POST_SORTS = [
+    ['default', '默认排序'],
+    ['time_desc', '时间 最新'],
+    ['time_asc', '时间 最早'],
+    ['name_asc', '名称 A→Z'],
+    ['name_desc', '名称 Z→A'],
+    ['size_desc', '大小 大→小'],
+    ['size_asc', '大小 小→大'],
+    ['seeders_desc', '保种 多→少'],
+  ]
+
+  function sortPosts(list) {
+    if (!S.sort || S.sort === 'default') return list
+    var key = S.sort
+    function cmpTitle(a, b) {
+      var ta = String((a && a.card && a.card.title) || '')
+      var tb = String((b && b.card && b.card.title) || '')
+      return ta.localeCompare(tb, 'zh-CN', { numeric: true, sensitivity: 'base' })
+    }
+    return list.slice().sort(function (a, b) {
+      var diff = 0
+      if (key === 'time_desc') diff = (Number(b.updated_at) || 0) - (Number(a.updated_at) || 0)
+      else if (key === 'time_asc') diff = (Number(a.updated_at) || 0) - (Number(b.updated_at) || 0)
+      else if (key === 'name_asc') diff = cmpTitle(a, b)
+      else if (key === 'name_desc') diff = cmpTitle(b, a)
+      else if (key === 'size_desc') diff = count(b.card && b.card.total_size) - count(a.card && a.card.total_size)
+      else if (key === 'size_asc') diff = count(a.card && a.card.total_size) - count(b.card && b.card.total_size)
+      else if (key === 'seeders_desc') diff = count(b.online_seeders) - count(a.online_seeders)
+      return diff || ((Number(b.seq) || 0) - (Number(a.seq) || 0))
+    })
+  }
+
   function renderPosts() {
     var box = $('#g-posts', root)
     if (!box) return
@@ -392,7 +456,7 @@
     Object.keys(S.claimPickers).forEach(function (k) { if (S.claimPickers[k] && S.claimPickers[k].destroy) S.claimPickers[k].destroy() })
     S.pickers = {}
     S.claimPickers = {}
-    var shown = S.posts.filter(match)
+    var shown = sortPosts(S.posts.filter(match))
     box.innerHTML = shown.length ? shown.map(postHtml).join('')
       : '<div class="empty-state">' + (S.posts.length || filtering() ? '没有符合条件的资源'
         : '群里还没有资源。点上方「发布资源」选网盘文件发布，或「从已有分享发布」复用本机的普通分享。') + '</div>'
@@ -412,16 +476,24 @@
     return '<option value="">全部发布者</option>' + html
   }
 
+  function sortOptions() {
+    return POST_SORTS.map(function (pair) {
+      return '<option value="' + pair[0] + '"' + (pair[0] === S.sort ? ' selected' : '') + '>' + esc(pair[1]) + '</option>'
+    }).join('')
+  }
+
   function postsToolbar() {
-    return '<div class="row">' +
+    return '<div class="row posts-search">' +
       '<input type="text" id="gp-q" maxlength="' + LIM.q + '" placeholder="搜索片名 / 标签 / 简介 / 文件名" value="' +
-      esc(S.keyword) + '" style="flex:1">' +
+      esc(S.keyword) + '">' +
       '<select id="gp-author">' + authorOptions() + '</select>' +
+      '<select id="gp-sort" aria-label="排序方式">' + sortOptions() + '</select></div>' +
+      '<div class="row posts-actions">' +
       '<label class="row"><input type="checkbox" id="gp-online"' + (S.onlineOnly ? ' checked' : '') + '> 仅看在线保种</label>' +
       '<label class="row"><input type="checkbox" id="gp-hide"' + (S.hideSaved ? ' checked' : '') + '> 隐藏已存</label>' +
-      '<button class="btn small" data-g="sync">同步</button></div>' +
-      '<div class="row end"><button class="btn small primary" data-g="publish">发布资源</button>' +
-      '<button class="btn small" data-g="publish-share">从已有分享发布</button></div>'
+      '<button class="btn small" data-g="sync">同步</button>' +
+      '<div class="row end posts-publish"><button class="btn small primary" data-g="publish">发布资源</button>' +
+      '<button class="btn small" data-g="publish-share">从已有分享发布</button></div></div>'
   }
 
   // 发布者下拉：用成员列表（只取 active）填充，每个群只拉一次
@@ -567,15 +639,6 @@
       } else if (targetTag) {
         targetTag.remove()
       }
-      var tag = $('[data-follow-tag]', meta)
-      if (followOn && !tag) {
-        var sp = document.createElement('span')
-        sp.setAttribute('data-follow-tag', '')
-        sp.textContent = '追更中'
-        meta.appendChild(sp)
-      } else if (!followOn && tag) {
-        tag.remove()
-      }
     }
     var head = $('.card-head', cardEl)
     if (head) {
@@ -587,6 +650,13 @@
       } else if (html) {
         var titleEl = $('.card-title', head)
         if (titleEl) titleEl.insertAdjacentHTML('afterend', html)
+      }
+      var followTag = $('[data-follow-tag]', head)
+      if (followOn && !followTag) {
+        var anchor = $('[data-saved]', head) || $('.card-title', head)
+        if (anchor) anchor.insertAdjacentHTML('afterend', '<span class="badge follow" data-follow-tag>追更中</span>')
+      } else if (!followOn && followTag) {
+        followTag.remove()
       }
     }
   }
@@ -828,7 +898,7 @@
     if (!t || !t.drive_id || !items.length) return null
     var parent = String(t.parent_id || '0')
     return { drive_id: t.drive_id, parent_id: parent, items: items.map(function (i) {
-      return { id: String(i.id), name: String(i.name || ''), is_dir: !!i.is_dir, parent_id: parent }
+      return { id: String(i.id), name: String(i.name || ''), is_dir: !!i.is_dir, parent_id: i.parent_id != null ? String(i.parent_id) : parent }
     }) }
   }
 
@@ -1244,13 +1314,13 @@
         var invites = arr(res[1], 'invites').filter(function (i) { return i && typeof i === 'object' })
         body.innerHTML = card('邀请',
           '<p class="hint">邀请链接含群密钥，只发给信任的人。' + (isOwner ? '' : '群主关闭「允许成员邀请」时只有群主能生成。') + '</p>' +
-          '<div class="row"><label>次数（0 不限）<input type="number" id="gi-uses" min="0" value="1" style="width:80px"></label>' +
-          '<label>有效期 <select id="gi-ttl">' + INVITE_TTL.map(function (o) {
+          '<div class="row gi-form"><label class="row">次数（0 不限）<input type="number" id="gi-uses" min="0" value="1"></label>' +
+          '<label class="row">有效期<select id="gi-ttl">' + INVITE_TTL.map(function (o) {
             return '<option value="' + o[0] + '"' + (o[0] === 604800 ? ' selected' : '') + '>' + o[1] + '</option>'
           }).join('') + '</select></label>' +
           '<button class="btn primary" data-g="invite">生成邀请链接</button></div>' +
-          '<div class="hint">长期有效的邀请不会自动过期，泄露后请及时在下方作废。</div><div id="gi-result"></div>' +
-          (invites.length ? '<h4>有效邀请</h4>' + invites.map(inviteHtml).join('') : '')) +
+          '<div class="hint" style="margin-top:8px">长期有效的邀请不会自动过期，泄露后请及时在下方作废。</div><div id="gi-result"></div>' +
+          (invites.length ? '<h4 class="gi-sub">有效邀请</h4>' + invites.map(inviteHtml).join('') : '')) +
           '<h3>成员（' + esc(members.length) + '）</h3>' + members.map(function (m) { return memberHtml(m, g, isOwner) }).join('')
         DriveCat.resize()
       }).catch(function (err) { if (live(t)) { body.innerHTML = ''; msg(err.message, 'err') } })
@@ -1757,6 +1827,7 @@
     })).then(function (g) {
       S.gid = g.group_id
       S.view = 'members'
+      S.openPanel = null
       $('#gc-name', root).value = ''
       RU.setMsg(box, '建群成功。群密钥与群主凭证只保存在本机，丢失后无法恢复群主身份，请尽快做好备份。', 'warn')
       return loadGroups().then(function () { if (g && g.backup_required !== false) openBackupGuide() })
@@ -1784,7 +1855,10 @@
           '或导入正确的加密备份修复凭证。在修复前群资料与资源可能无法解密。', 'err')
         DriveCat.toast('入群群密钥校验异常，请核对邀请链接', 'error')
       } else {
-        RU.setMsg(box, g.status === 'pending' ? '已提交入群申请，等待群主审批' : '已加入群', g.status === 'pending' ? 'warn' : 'ok')
+        S.openPanel = null
+        var okText = g.status === 'pending' ? '已提交入群申请，等待群主审批' : '已加入群'
+        RU.setMsg(box, okText, g.status === 'pending' ? 'warn' : 'ok')
+        DriveCat.toast(okText, 'success')
       }
       return loadGroups()
     }).catch(function (err) { RU.setMsg(box, err.message, 'err') })
@@ -1810,6 +1884,13 @@
     var t = ticket()
     var job
     if (act === 'reload') return loadGroups()
+    if (act === 'panel') {
+      var p = btn && btn.getAttribute('data-panel')
+      S.openPanel = S.openPanel === p ? null : p
+      syncPanels()
+      return
+    }
+    if (act === 'panel-close') { S.openPanel = null; syncPanels(); return }
     if (act === 'create') return createGroup(btn)
     if (act === 'join') return joinGroup(btn)
     if (act === 'sync') return fetchPosts(true)
@@ -1906,6 +1987,7 @@
       closeDialog()
       S.gid = el.getAttribute('data-gid')
       S.view = 'posts'
+      S.openPanel = null
       renderList()
       renderDetail()
     } else if ((el = t.closest('[data-view]'))) {
@@ -1939,6 +2021,7 @@
   function onChange(e) {
     var id = e.target.id
     if (id === 'gp-hide') { S.hideSaved = e.target.checked; renderPosts() }
+    else if (id === 'gp-sort') { S.sort = e.target.value || 'default'; renderPosts() }
     else if (id === 'gp-author') { S.author = e.target.value; fetchPosts(false) }
     else if (id === 'gp-online') { S.onlineOnly = e.target.checked; fetchPosts(false) }
     else if (id === 'gs-remote') renderDefaultDir()

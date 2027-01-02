@@ -1270,6 +1270,7 @@ class ReceiveService:
         finally:
             if task_id in self.tasks and task.get("status") == "queued" and not self._closing:
                 self._enqueue_nowait(task_id)
+        self._remember_target(task["target"], used_at=now)
         return self.public_task(task, include_items=False)
 
     async def create_group_task(self, *, group_id: str, post_id: str, drive_id: int, parent_id: str,
@@ -1440,6 +1441,8 @@ class ReceiveService:
             finally:
                 if task_id in self.tasks and task.get("status") == "queued" and not self._closing:
                     self._enqueue_nowait(task_id)
+            if not auto_follow:
+                self._remember_target(task["target"], used_at=now)
             return self.public_task(task, include_items=False)
         finally:
             rem = self._inflight_creates.get(post_key, 0) - 1
@@ -1685,6 +1688,114 @@ class ReceiveService:
             if task_id in self.tasks and task.get("status") == "queued" and not self._closing:
                 self._enqueue_nowait(task_id)
         return self.public_task(task, include_items=False)
+
+    # ── 最近秒存目录 ──
+
+    def _remember_target(self, target: Any, *, used_at: Optional[int] = None) -> None:
+        if not isinstance(target, dict):
+            return
+        try:
+            did = int(target.get("drive_id") or 0)
+            if did <= 0:
+                return
+            if not self.store.has_recent_targets():
+                seed = self._backfill_recent_from_tasks()
+                if seed:
+                    self.store.save_recent_targets(seed)
+            self.store.record_recent_target(
+                drive_id=did,
+                drive_name=str(target.get("drive_name") or ""),
+                parent_id=str(target.get("parent_id") or "0"),
+                label=str(target.get("label") or ""),
+                used_at=used_at,
+            )
+        except Exception as exc:  # noqa: BLE001
+            self.log.warning(f"[RapidUpload] 记录最近秒存目录失败：{exc}")
+
+    def _filter_recent(self, items: List[Dict[str, Any]], active_drives: Dict[int, str]) -> List[Dict[str, Any]]:
+        out: List[Dict[str, Any]] = []
+        seen = set()
+        for item in items:
+            try:
+                did = int(item.get("drive_id") or 0)
+            except (TypeError, ValueError):
+                continue
+            if did not in active_drives:
+                continue
+            pid = str(item.get("parent_id") or "0").strip() or "0"
+            key = (did, pid)
+            if key in seen:
+                continue
+            seen.add(key)
+            label = str(item.get("label") or "").strip()
+            if pid == "0":
+                label = "/"
+            elif label and not label.startswith("/"):
+                label = "/" + label
+            out.append({
+                "drive_id": did,
+                "drive_name": active_drives[did],
+                "parent_id": pid,
+                "label": label,
+                "used_at": int(item.get("used_at") or 0),
+            })
+            if len(out) >= self.store.MAX_RECENT_TARGETS:
+                break
+        return out
+
+    def _backfill_recent_from_tasks(self) -> List[Dict[str, Any]]:
+        if not self.tasks:
+            return []
+        ordered = sorted(
+            (t for t in self.tasks.values() if not t.get("auto_follow") and isinstance(t.get("target"), dict)),
+            key=lambda t: int(t.get("created_at") or 0),
+            reverse=True,
+        )
+        out: List[Dict[str, Any]] = []
+        seen = set()
+        for t in ordered:
+            tgt = t["target"]
+            try:
+                did = int(tgt.get("drive_id") or 0)
+            except (TypeError, ValueError):
+                continue
+            if did <= 0:
+                continue
+            pid = str(tgt.get("parent_id") or "0").strip() or "0"
+            if (did, pid) in seen:
+                continue
+            seen.add((did, pid))
+            label = str(tgt.get("label") or "").strip()
+            if pid == "0":
+                label = "/"
+            elif label and not label.startswith("/"):
+                label = "/" + label
+            out.append({
+                "drive_id": did,
+                "drive_name": str(tgt.get("drive_name") or "").strip(),
+                "parent_id": pid,
+                "label": label,
+                "used_at": int(t.get("created_at") or 0),
+            })
+            if len(out) >= self.store.MAX_RECENT_TARGETS:
+                break
+        return out
+
+    def list_recent_targets(self, active_drives: Dict[int, str]) -> List[Dict[str, Any]]:
+        if self.store.has_recent_targets():
+            stored = self.store.load_recent_targets()
+        else:
+            stored = self._backfill_recent_from_tasks()
+        return self._filter_recent(stored, active_drives)
+
+    def remove_recent_target(self, drive_id: int, parent_id: str,
+                             active_drives: Dict[int, str]) -> List[Dict[str, Any]]:
+        did = int(drive_id or 0)
+        pid = str(parent_id or "0").strip() or "0"
+        base = self.store.load_recent_targets() if self.store.has_recent_targets() else self._backfill_recent_from_tasks()
+        items = [x for x in base if (x["drive_id"], x["parent_id"]) != (did, pid)]
+        self.store.save_recent_targets(items)
+        return self._filter_recent(items, active_drives)
 
     async def cancel(self, task_id: str) -> Dict[str, Any]:
         task = self.get_task(task_id)

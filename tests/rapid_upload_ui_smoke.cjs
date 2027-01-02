@@ -65,6 +65,10 @@ const state = {
     onebot: { enabled: false, access_token_set: false }, webhook: { enabled: false, url: '' },
     bindings: XSS, alert: '同一个 Token 已配置了其他 API 反代 ' + XSS },
   seeds: [{ group_id: 'gA1', post_id: 'p1', revision: 1, files: 3, item_count: 3, paused: false, size: 6000 }],   // 第一次发到 gB2 失败，用来测「重试失败的群」
+  recentTargets: [
+    { drive_id: 3, drive_name: '备用115', parent_id: '1234567890123456789', label: '/影视/电影', used_at: 1733500200 },
+    { drive_id: 2, drive_name: '我的115', parent_id: '50', label: '/Inbox ' + XSS, used_at: 1733500100 },
+  ],
 }
 const previewItems = [
   { id: '1', path: 'Show/Season 1/E01.mkv', size: 1000, has_preid: false },
@@ -236,15 +240,75 @@ function route (method, path, body) {
     return { ...state.shares[0], title: body.title || 'Show 等 2 项', password: body.password, skipped: [{ path: 'Show/x.mkv', reason: '缺少 SHA1' }] }
   }
   if (path === '/codes/export') return { text: '115://movie.mkv|3000|' + 'A'.repeat(40), count: 1, total_size: 3000, skipped: [] }
-  if (path === '/drives') return { drives: [{ id: 2, name: '我的115', is_active: true }, { id: 3, name: '备用115', is_active: true }] }
+  if (path === '/drives') return { drives: [{ id: 2, name: '我的115', is_active: true }, { id: 3, name: '备用115', is_active: true }], can_search: true }
+  if (path === '/recent-targets' && method === 'GET') return { targets: state.recentTargets }
+  if (path.startsWith('/recent-targets?') && method === 'DELETE') {
+    const qs = new URL('http://x' + path).searchParams
+    const did = Number(qs.get('drive_id')), pid = qs.get('parent_id') || '0'
+    state.recentTargets = state.recentTargets.filter(t => !(t.drive_id === did && String(t.parent_id) === pid))
+    return { targets: state.recentTargets }
+  }
   if (path.startsWith('/drives/3/browse')) {
-    const parent = new URL('http://x' + path).searchParams.get('parent_id')
+    const url = new URL('http://x' + path)
+    const parent = url.searchParams.get('parent_id')
+    const incAnc = url.searchParams.get('include_ancestors') === 'true'
     const dirs = { '0': ['70', '影视'], '70': ['1234567890123456789', '电影'], '1234567890123456789': ['80', '新片'] }
-    return { items: dirs[parent] ? [{ id: dirs[parent][0], name: dirs[parent][1], is_dir: true, size: 0 }] : [] }
+    const ancs = {
+      '70': [{ id: '70', name: '影视' }],
+      '1234567890123456789': [{ id: '70', name: '影视' }, { id: '1234567890123456789', name: '电影' }],
+      '80': [{ id: '70', name: '影视' }, { id: '1234567890123456789', name: '电影' }, { id: '80', name: '新片' }],
+    }
+    if (parent === 'big_dir') {
+      const ob = url.searchParams.get('order_by') || 'name'
+      const od = url.searchParams.get('order_dir') || 'asc'
+      const pt = Number(url.searchParams.get('page_token') || '0')
+      const pool = [
+        { id: 'bd1', name: 'A-Old', is_dir: true, size: 0, modified_at: 1733500100 },
+        { id: 'bd2', name: 'B-Mid', is_dir: true, size: 0, modified_at: 1733500200 },
+        { id: 'bd3', name: 'C-New', is_dir: true, size: 0, modified_at: 1733500300 },
+      ].sort((a, b) => {
+        const diff = ob === 'modified_at' ? a.modified_at - b.modified_at : a.name.localeCompare(b.name)
+        return od === 'desc' ? -diff : diff
+      })
+      const page = pool.slice(pt, pt + 2)
+      return { items: page, next_page_token: pt + 2 < pool.length ? String(pt + 2) : null, paged: true }
+    }
+    const out = { items: dirs[parent] ? [{ id: dirs[parent][0], name: dirs[parent][1], is_dir: true, size: 0 }] : [], next_page_token: null, paged: true }
+    if (!state.noAncestors && incAnc && ancs[parent]) out.ancestors = ancs[parent]
+    return out
   }
   if (path.startsWith('/drives/2/browse')) {
-    const parent = new URL('http://x' + path).searchParams.get('parent_id')
-    return { items: parent === '0' ? [{ id: '50', name: 'Inbox', is_dir: true, size: 0 }] : [] }
+    const url = new URL('http://x' + path)
+    const parent = url.searchParams.get('parent_id')
+    const withFiles = url.searchParams.get('files') === 'true'
+    const items = parent === '0'
+      ? [{ id: '50', name: 'Inbox', is_dir: true, size: 0, modified_at: 1733500100 }]
+      : (parent === '50' ? [
+        { id: '52', name: 'Alpha', is_dir: true, size: 0, modified_at: 1733500100 },
+        { id: '53', name: 'Zulu', is_dir: true, size: 0, modified_at: 1733500900 },
+        ...(withFiles ? [
+          { id: '54', name: 'small.mkv', is_dir: false, size: 1000, modified_at: 1733500800 },
+          { id: '55', name: 'big.mkv', is_dir: false, size: 9000, modified_at: 1733500200 },
+        ] : []),
+      ] : [])
+    const out = { items }
+    if (parent === '50') out.ancestors = [{ id: '50', name: 'Inbox' }]
+    return out
+  }
+  if (/^\/drives\/\d+\/search\?/.test(path)) {
+    const url = new URL('http://x' + path)
+    const did = Number(path.match(/^\/drives\/(\d+)\//)[1])
+    const q = (url.searchParams.get('q') || '').toLowerCase()
+    const withFiles = url.searchParams.get('files') === 'true'
+    const pool = did === 3 ? [
+      { id: '70', name: '影视', is_dir: true, size: 0, parent_id: '0', location: '根目录' },
+      { id: '1234567890123456789', name: '电影', is_dir: true, size: 0, parent_id: '70', location: '影视' },
+      { id: '80', name: '新片', is_dir: true, size: 0, parent_id: '1234567890123456789', location: '电影 ' + XSS },
+    ] : [
+      { id: '50', name: 'Inbox', is_dir: true, size: 0, parent_id: '0', location: '根目录' },
+      { id: '51', name: 'InboxFile.mkv', is_dir: false, size: 4096, parent_id: '50', location: 'Inbox' },
+    ]
+    return { items: pool.filter(i => (withFiles || i.is_dir) && i.name.toLowerCase().includes(q)) }
   }
   if (path === '/receive/preview') {
     if (!body.password) return { kind: 'dc115', need_password: true, relay_host: 'relay.example.com', has_pwd: true }
@@ -418,6 +482,34 @@ async function open (page) {
   assert.equal(await evaluate(`document.querySelector('#receive-form input[data-dir="Show"]').indeterminate`), true)
   await shot('preview')
   await until(`document.querySelector('#receive-form .dp-list .entry')`, 'dir picker')
+  // 最近秒存一键目录：跨盘切换 + 完整祖先面包屑 + XSS 转义 + 移除单条记录
+  await until(`document.querySelectorAll('#receive-form .dp-chip').length === 2`, 'recent target chips')
+  assert.equal(await evaluate(`document.querySelectorAll('#receive-form .dp-recent img').length`), 0)
+  assert.match(await text('#receive-form .dp-recent'), /\/Inbox <img src=x/)
+  await click('#receive-form .dp-chip-btn[data-recent="0"]')
+  await until(`document.querySelector('#receive-form .dp-drive').value === '3' && document.querySelector('#receive-form .dp-crumbs').textContent.includes('电影')`, 'recent chip jump')
+  assert.match(await text('#receive-form .dp-crumbs'), /根目录\/影视\/电影/)
+  assert.equal(await evaluate(`document.querySelector('#receive-form .dp-chip').classList.contains('active')`), true)
+  // 搜索框：输入仅本地即时筛选（不发 /search 请求）；按回车 / 点「全盘搜」才调用后端搜索；点搜索结果目录直达并展开面包屑
+  const searchMark = calls.length
+  await setValue('#receive-form .dp-search-input', '不存在目录')
+  await until(`document.querySelector('#receive-form .dp-list').textContent.includes('当前目录无匹配项')`, 'local dir filter')
+  assert.equal(calls.slice(searchMark).some(c => c.path.includes('/search')), false)
+  await setValue('#receive-form .dp-search-input', '新片')
+  await click('#receive-form .dp-search-btn')
+  await until(`document.querySelector('#receive-form .dp-search-head') && document.querySelector('#receive-form .dp-loc')`, 'remote drive search')
+  assert.match(lastCall('GET', '/drives/3/search').path, /q=%E6%96%B0%E7%89%87/)
+  assert.equal(await evaluate(`document.querySelectorAll('#receive-form .dp-list img').length`), 0)
+  assert.match(await text('#receive-form .dp-loc'), /电影 <img src=x/)
+  await evaluate(`document.querySelector('#receive-form .dp-list .entry').click()`)
+  await until(`document.querySelector('#receive-form .dp-crumbs').textContent.includes('新片') && !document.querySelector('#receive-form .dp-search-head')`, 'enter searched dir')
+  assert.match(await text('#receive-form .dp-crumbs'), /根目录\/影视\/电影\/新片/)
+  // 移除一条最近秒存目录记录，再切回「我的115 / Inbox」完成任务提交
+  await click('#receive-form .dp-chip-del[data-recent-del="0"]')
+  await until(`document.querySelectorAll('#receive-form .dp-chip').length === 1`, 'delete recent chip')
+  assert.match(lastCall('DELETE', '/recent-targets').path, /drive_id=3&parent_id=1234567890123456789/)
+  await evaluate(`(() => { const s = document.querySelector('#receive-form .dp-drive'); s.value = '2'; s.dispatchEvent(new Event('change', { bubbles: true })) })()`)
+  await until(`document.querySelector('#receive-form .dp-list .entry') && document.querySelector('#receive-form .dp-list .entry').textContent.includes('Inbox')`, 'switch back to drive 2')
   await evaluate(`document.querySelector('#receive-form .dp-list .entry').click()`)
   await until(`document.querySelector('#receive-form .dp-crumbs').textContent.includes('Inbox')`, 'enter dir')
   await click('#receive-form .rf-start')
@@ -491,6 +583,50 @@ async function open (page) {
   await click('#codes-export-btn')
   await until(`document.querySelector('#codes-export-text').value.startsWith('115://movie.mkv')`, 'export result')
   assert.deepEqual(lastCall('POST', '/codes/export').body.items, [{ id: '50', name: 'Inbox', is_dir: true }])
+  // DirPicker 排序（名称 / 时间含 .dp-mtime / 大小，且文件夹始终在文件前，零网络请求）
+  await evaluate(`document.querySelector('#codes-export-picker .dp-list .entry').click()`)
+  await until(`document.querySelectorAll('#codes-export-picker .dp-list .entry').length === 4`, 'enter inbox with 4 items')
+  const pickerNames = () => evaluate(`[...document.querySelectorAll('#codes-export-picker .dp-list .entry .name')].map(n => n.textContent)`)
+  assert.deepEqual(await pickerNames(), ['Alpha', 'Zulu', 'big.mkv', 'small.mkv'])
+  const dpSortMark = calls.length
+  await evaluate(`(() => { const s = document.querySelector('#codes-export-picker .dp-sort'); s.value = 'name_desc'; s.dispatchEvent(new Event('change', { bubbles: true })) })()`)
+  assert.deepEqual(await pickerNames(), ['Zulu', 'Alpha', 'small.mkv', 'big.mkv'])
+  await evaluate(`(() => { const s = document.querySelector('#codes-export-picker .dp-sort'); s.value = 'time_desc'; s.dispatchEvent(new Event('change', { bubbles: true })) })()`)
+  assert.deepEqual(await pickerNames(), ['Zulu', 'Alpha', 'small.mkv', 'big.mkv'])
+  assert.equal(await evaluate(`document.querySelectorAll('#codes-export-picker .dp-mtime').length`), 4)
+  await evaluate(`(() => { const s = document.querySelector('#codes-export-picker .dp-sort'); s.value = 'size_desc'; s.dispatchEvent(new Event('change', { bubbles: true })) })()`)
+  assert.deepEqual(await pickerNames(), ['Alpha', 'Zulu', 'big.mkv', 'small.mkv'])
+  await evaluate(`(() => { const s = document.querySelector('#codes-export-picker .dp-sort'); s.value = 'size_asc'; s.dispatchEvent(new Event('change', { bubbles: true })) })()`)
+  assert.deepEqual(await pickerNames(), ['Alpha', 'Zulu', 'small.mkv', 'big.mkv'])
+  assert.equal(calls.length, dpSortMark, 'DirPicker sort on fully-loaded dir should not make extra requests')
+
+  // DirPicker 大目录分页 + 切排序触发服务端 order_by + 加载更多追加下一页
+  const pagedStats = await evaluate(`(async () => {
+    const box = document.createElement('div'); document.body.appendChild(box)
+    const dp = RU.DirPicker(box, { initialDriveId: 3, initialParentId: 'big_dir', initialLabel: '/大目录', recent: false })
+    await dp.ready
+    const first = [...box.querySelectorAll('.dp-list .entry .name')].map(n => n.textContent)
+    const moreText1 = box.querySelector('.dp-more-btn') ? box.querySelector('.dp-more-btn').textContent : ''
+    // 未加载完时切「时间 最新」：向后端带 order_by=modified_at&order_dir=desc 重拉首页
+    const sel = box.querySelector('.dp-sort')
+    sel.value = 'time_desc'
+    sel.dispatchEvent(new Event('change', { bubbles: true }))
+    const wait = async fn => { const end = Date.now() + 4000; while (!fn()) { if (Date.now() > end) throw Error('t'); await new Promise(r => setTimeout(r, 20)) } }
+    await wait(() => box.querySelector('.dp-list .entry .name') && box.querySelector('.dp-list .entry .name').textContent === 'C-New')
+    const afterSort = [...box.querySelectorAll('.dp-list .entry .name')].map(n => n.textContent)
+    // 点「加载更多」追加第 2 页后，分页按钮消失
+    box.querySelector('.dp-more-btn').click()
+    await wait(() => box.querySelectorAll('.dp-list .entry').length === 3 && !box.querySelector('.dp-more-btn'))
+    const afterMore = [...box.querySelectorAll('.dp-list .entry .name')].map(n => n.textContent)
+    dp.destroy(); box.remove()
+    return { first, moreText1, afterSort, afterMore }
+  })()`)
+  assert.deepEqual(pagedStats.first, ['A-Old', 'B-Mid'])
+  assert.match(pagedStats.moreText1, /加载更多.*2/)
+  assert.deepEqual(pagedStats.afterSort, ['C-New', 'B-Mid'])
+  assert.deepEqual(pagedStats.afterMore, ['C-New', 'B-Mid', 'A-Old'])
+  assert(calls.some(c => c.path.includes('/drives/3/browse?parent_id=big_dir') && c.path.includes('order_by=modified_at') && c.path.includes('order_dir=desc')))
+  assert(calls.some(c => c.path.includes('/drives/3/browse?parent_id=big_dir') && c.path.includes('page_token=2') && c.path.includes('order_by=modified_at')))
 
   await command('Emulation.setDeviceMetricsOverride', { width: 375, height: 812, deviceScaleFactor: 1, mobile: true })
   assert.equal(await evaluate('document.documentElement.scrollWidth <= window.innerWidth'), true)
@@ -509,6 +645,13 @@ async function open (page) {
 
   await click('.tab[data-tab=groups]')
   await until(postCount(2), 'group posts')
+  // 群资源工具栏布局：发布按钮行不能与首条资源卡片重叠
+  const toolbarGap = await evaluate(`(() => {
+    const acts = document.querySelector('.posts-actions').getBoundingClientRect()
+    const first = document.querySelector('#g-posts .card').getBoundingClientRect()
+    return first.top - acts.bottom
+  })()`)
+  assert(toolbarGap >= 8, 'expected .posts-actions separated from first post card by >= 8px, got ' + toolbarGap)
   assert.match(await text('#g-list'), /<img src=x/)
   // 2.19 角标：资源列表加载成功后 mark-read，未读角标消失；待审角标保留；恶意 unread_count 不出角标
   await until(`!document.querySelector('#g-list [data-badge=unread]')`, 'mark-read clears unread badge')
@@ -555,6 +698,25 @@ async function open (page) {
   assert.match(lastCall('GET', '/groups/gA1/posts?').path, /online_only=true/)
   await setCheck('#gp-online', false)
   await until(postCount(2), 'online cleared')
+  // 群资源排序（时间 / 名称 / 大小 / 保种，纯前端即时排序，零额外请求）
+  const gpIds = () => evaluate(`[...document.querySelectorAll('#g-posts [data-post]')].map(el => el.getAttribute('data-post'))`)
+  assert.deepEqual(await gpIds(), ['p1', 'p2'])
+  const gpSortMark = calls.length
+  await setSelect('#gp-sort', 'time_desc')
+  assert.deepEqual(await gpIds(), ['p2', 'p1'])
+  await setSelect('#gp-sort', 'time_asc')
+  assert.deepEqual(await gpIds(), ['p1', 'p2'])
+  await setSelect('#gp-sort', 'size_desc')
+  assert.deepEqual(await gpIds(), ['p2', 'p1'])
+  await setSelect('#gp-sort', 'size_asc')
+  assert.deepEqual(await gpIds(), ['p1', 'p2'])
+  await setSelect('#gp-sort', 'seeders_desc')
+  assert.deepEqual(await gpIds(), ['p1', 'p2'])
+  await setSelect('#gp-sort', 'name_desc')
+  assert.deepEqual(await gpIds(), ['p2', 'p1'])
+  await setSelect('#gp-sort', 'default')
+  assert.deepEqual(await gpIds(), ['p1', 'p2'])
+  assert.equal(calls.length, gpSortMark, 'group post sort should not make extra requests')
 
   // 资源详情（GET /posts/{pid}）→ 目录树勾选部分文件 → selected_item_ids / selected_empty_dirs
   await click('[data-post="p1"] [data-p=detail]')
@@ -945,11 +1107,13 @@ async function open (page) {
   await click('#g-dlg [data-g=dlg-close]')
   await dlgClosed('detail true closed')
   assert.equal(await text('[data-post="p2"] [data-p=follow]'), '关闭追更')
+  assert.equal(await text('[data-post="p2"] .card-head .badge.follow[data-follow-tag]'), '追更中')
   assert.equal(await evaluate(`document.querySelector('[data-post="p2"] [data-p=follow]').getAttribute('data-next-follow')`), '0')
   const beforeFollowClick = calls.length
   await click('[data-post="p2"] [data-p=follow]')
   await waitFor(() => calls.slice(beforeFollowClick).some(c => c.method === 'PUT' && c.path === '/groups/gA1/posts/p2/auto-follow?enabled=false'), 'follow button matches text and sends false')
   await waitFor(() => calls.slice(beforeFollowClick).some(c => c.method === 'GET' && c.path === '/groups/gA1/posts?sync=false'), 'follow refreshAfter done')
+  await until(`!document.querySelector('[data-post="p2"] .card-head [data-follow-tag]')`, 'follow badge removed')
   await new Promise(r => setTimeout(r, 80))
 
   // R3-P2-03：未保存卡片 p1 在后台完成首次部分保存并开启追更后，打开详情刷新并关闭，卡片整组按钮完整同步（出现增量/关闭追更/清除已存，移除标记已存）；反向恢复未保存也同步移除
@@ -1149,8 +1313,9 @@ async function open (page) {
     await until(`document.querySelector('#gs-picker-wrap').classList.contains('hidden')`, 'P1-R02 cancel')
   }
 
-  // P2-R01：旧记录有非零 parent_id 但缺 target_label 时，展示「目录 #ID」且修改时仍按原 parent_id 恢复、不落盘假路径
+  // P2-R01：旧记录有非零 parent_id 但缺 target_label 时，展示「目录 #ID」且宿主无 ancestors 时仍按原 parent_id 恢复、不落盘假路径
   {
+    state.noAncestors = true
     state.groups[0].default_drive_id = 3
     state.groups[0].default_drive_name = '备用115'
     state.groups[0].default_drive_available = true
@@ -1165,6 +1330,7 @@ async function open (page) {
     await until(`document.querySelector('#gs-picker-wrap').classList.contains('hidden')`, 'P2-R01 saved')
     assert.equal(lastCall('PUT', '/groups/gA1/local-settings').body.default_parent_id, '1234567890123456789')
     assert.equal(lastCall('PUT', '/groups/gA1/local-settings').body.default_target_label, '')
+    state.noAncestors = false
   }
 
   // P2-02 & 原网盘不可用：帖子入口禁用默认保存并告警；群设置展示「网盘不可用」；点重新选择时不自动选首个网盘
@@ -1228,7 +1394,11 @@ async function open (page) {
   assert.match(await evaluate(`document.querySelector('#bt-tg-api').value`), /key=\*\*\*/)
   await noImg()
 
+  // 已有群时，建群 / 加群 / 凭证备份默认收起，不堆在资源列表底部；通过顶部操作按钮按需展开
+  assert.equal(await evaluate(`document.querySelector('#g-manage').classList.contains('hidden')`), true)
   // 建群：backup_required → 备份引导弹窗（口令 < 8 拒绝，合格后导出）
+  await click('[data-g=panel][data-panel=create]')
+  await until(`!document.querySelector('#g-panel-create').classList.contains('hidden')`, 'open create panel')
   await setValue('#gc-name', '新群')
   await setValue('#gc-nick', '群主')
   await click('[data-g=create]')
@@ -1246,6 +1416,8 @@ async function open (page) {
 
   // P0-05：建群口令读取后立即清空；默认 Relay 变化后绝不把旧口令跨源发送
   assert.equal(lastCall('POST', '/groups').body.create_token, undefined)
+  await click('[data-g=panel][data-panel=create]')
+  await until(`!document.querySelector('#g-panel-create').classList.contains('hidden')`, 'reopen create panel 2')
   await setValue('#gc-name', '新群2')
   await setValue('#gc-nick', '群主')
   await setValue('#gc-token', 'tokenA')
@@ -1261,6 +1433,8 @@ async function open (page) {
   // 默认 Relay 在别处被改（表单记录的 origin 已过期）：提交前拦截，旧口令不发送
   const savedRelay = state.settings.relay_url
   state.settings.relay_url = 'https://relay-b.example.com'
+  await click('[data-g=panel][data-panel=create]')
+  await until(`!document.querySelector('#g-panel-create').classList.contains('hidden')`, 'reopen create panel 3')
   await setValue('#gc-name', '新群3')
   await setValue('#gc-nick', '群主')
   await setValue('#gc-token', 'tokenA')
@@ -1279,6 +1453,8 @@ async function open (page) {
   await setValue('#gc-name', '')
 
   // 入群：key_warning 必须醒目告警，不能当普通成功
+  await click('[data-g=panel][data-panel=join]')
+  await until(`!document.querySelector('#g-panel-join').classList.contains('hidden')`, 'open join panel')
   await setValue('#gj-text', 'https://relay.example.com/g/gB2#i=x&k=y')
   await setValue('#gj-nick', '新人')
   await click('[data-g=join]')
@@ -1286,12 +1462,16 @@ async function open (page) {
   assert.match(await text('#gj-msg'), /群密钥校验异常：群资料无法用邀请里的群密钥解密 <img src=x/)
   assert.equal(await evaluate(`document.querySelector('#gj-msg').classList.contains('err')`), true)
   // 导入备份：results[].key_warning 汇总告警
+  await click('[data-g=panel][data-panel=backup]')
+  await until(`!document.querySelector('#g-panel-backup').classList.contains('hidden')`, 'open backup panel')
   await evaluate(`document.querySelector('#gb-pass').value = 'longpassword1'`)
   await evaluate(`document.querySelector('#gb-text').value = '{"format":"dc115g-backup-v1"}'`)
   await click('[data-g=backup-import]')
   await until(`document.querySelector('#gb-msg').textContent.includes('密钥校验异常')`, 'import key warning')
   assert.match(await text('#gb-msg'), /1 个群密钥校验异常：影视群（密钥指纹不一致 <img src=x/)
   assert.equal(await evaluate(`document.querySelector('#gb-msg').classList.contains('err')`), true)
+  await click('#g-panel-backup [data-g=panel-close]')
+  await until(`document.querySelector('#g-manage').classList.contains('hidden')`, 'close backup panel')
   // 2.1：待审批群「检查审批结果」→ /refresh 带回 key_warning：先醒目告警（toast + 群提示栏），再刷新群列表
   await click('[data-gid="gC3"]')
   await until(`document.querySelector('#g-body [data-g=refresh]')`, 'pending group refresh button')

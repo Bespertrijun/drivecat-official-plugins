@@ -187,6 +187,79 @@ class JsonStore:
     def save_settings(self, settings: Dict[str, Any]) -> None:
         self.write("settings.json", {k: settings[k] for k in DEFAULT_SETTINGS})
 
+    # ── 最近秒存目录（最多保留 10 条，按 (drive_id, parent_id) 去重） ──
+
+    MAX_RECENT_TARGETS = 10
+
+    def has_recent_targets(self) -> bool:
+        return self._path("recent_targets.json").is_file()
+
+    def save_recent_targets(self, items: list) -> None:
+        self.write("recent_targets.json", items[:self.MAX_RECENT_TARGETS])
+
+    def load_recent_targets(self) -> list:
+        raw = self.read("recent_targets.json", [], expect=list)
+        out = []
+        seen = set()
+        for item in raw if isinstance(raw, list) else []:
+            if not isinstance(item, dict):
+                continue
+            try:
+                did = int(item.get("drive_id") or 0)
+            except (TypeError, ValueError):
+                continue
+            if did <= 0:
+                continue
+            pid = str(item.get("parent_id") or "0").strip() or "0"
+            key = (did, pid)
+            if key in seen:
+                continue
+            seen.add(key)
+            label = str(item.get("label") or "").strip()
+            if pid == "0" and not label:
+                label = "/"
+            out.append({
+                "drive_id": did,
+                "drive_name": str(item.get("drive_name") or "").strip(),
+                "parent_id": pid,
+                "label": label,
+                "used_at": int(item.get("used_at") or 0),
+            })
+            if len(out) >= self.MAX_RECENT_TARGETS:
+                break
+        return out
+
+    def record_recent_target(self, drive_id: int, drive_name: str, parent_id: str,
+                             label: str = "", used_at: Optional[int] = None) -> list:
+        did = int(drive_id or 0)
+        if did <= 0:
+            return self.load_recent_targets()
+        pid = str(parent_id or "0").strip() or "0"
+        clean_label = str(label or "").strip()
+        if pid == "0":
+            clean_label = "/"
+        elif clean_label and not clean_label.startswith("/"):
+            clean_label = "/" + clean_label
+        entry = {
+            "drive_id": did,
+            "drive_name": str(drive_name or "").strip(),
+            "parent_id": pid,
+            "label": clean_label,
+            "used_at": int(used_at if used_at is not None else time.time()),
+        }
+        items = [x for x in self.load_recent_targets() if (x["drive_id"], x["parent_id"]) != (did, pid)]
+        items.insert(0, entry)
+        items = items[:self.MAX_RECENT_TARGETS]
+        self.write("recent_targets.json", items)
+        return items
+
+    def remove_recent_target(self, drive_id: int, parent_id: str) -> list:
+        did = int(drive_id or 0)
+        pid = str(parent_id or "0").strip() or "0"
+        items = [x for x in self.load_recent_targets() if (x["drive_id"], x["parent_id"]) != (did, pid)]
+        self.write("recent_targets.json", items)
+        return items
+
 
 def _fsync_dir(directory: Path) -> None:
     """让改名本身也落盘（POSIX）；不支持对目录 fsync 的平台忽略。"""

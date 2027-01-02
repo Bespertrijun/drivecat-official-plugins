@@ -502,28 +502,73 @@
     opts = opts || {}
     var dirLabel = opts.label || (opts.files ? '选择要导出的文件或目录' : '保存到目录（点击进入子目录，当前所在目录即为目标）')
     var currentPrefix = opts.currentPrefix || '将保存到：'
+    var showRecent = !opts.files && opts.recent !== false
     var token = (Number(container.__dpGen) || 0) + 1
     container.__dpGen = token
     var alive = true
     var disabled = false
     function active() { return alive && container.__dpGen === token }
 
+    var sortOptions =
+      '<option value="name_asc">名称 A→Z</option>' +
+      '<option value="name_desc">名称 Z→A</option>' +
+      '<option value="time_desc">时间 最新</option>' +
+      '<option value="time_asc">时间 最早</option>' +
+      (opts.files
+        ? '<option value="size_desc">大小 大→小</option><option value="size_asc">大小 小→大</option>'
+        : '')
+
     container.innerHTML =
       '<label class="field">目标网盘</label><select class="dp-drive"></select>' +
+      (showRecent ? '<div class="dp-recent hidden"></div>' : '') +
       '<label class="field">' + esc(dirLabel) + '</label>' +
-      '<div class="picker"><div class="crumbs dp-crumbs"></div><div class="dirlist dp-list"></div></div>' +
+      '<div class="picker">' +
+      '<div class="crumbs dp-crumbs"></div>' +
+      '<div class="dp-search">' +
+      '<input type="text" class="dp-search-input" maxlength="200" placeholder="筛选当前目录，按回车全盘搜索">' +
+      '<select class="dp-sort" aria-label="排序方式">' + sortOptions + '</select>' +
+      '<button type="button" class="btn small dp-search-btn">全盘搜</button>' +
+      '<button type="button" class="btn small dp-search-clear hidden">清除</button>' +
+      '</div>' +
+      '<div class="dirlist dp-list"></div></div>' +
       (opts.files ? '' : '<div class="hint dp-current" style="margin-top:6px"></div>') +
       '<div class="msg dp-msg"></div>'
     var driveSel = $('.dp-drive', container)
+    var recentBox = showRecent ? $('.dp-recent', container) : null
     var crumbs = $('.dp-crumbs', container)
+    var searchInput = $('.dp-search-input', container)
+    var sortSel = $('.dp-sort', container)
+    var searchBtn = $('.dp-search-btn', container)
+    var searchClear = $('.dp-search-clear', container)
     var list = $('.dp-list', container)
     var currentEl = $('.dp-current', container)
     var msg = $('.dp-msg', container)
     var stack = [{ id: '0', name: '根目录' }]
     var entries = []
+    var shownEntries = []
+    var drivesList = []
+    var recentTargets = []
+    var canSearch = true
+    var sortBy = 'name_asc'
+    var searchMode = false
+    var searchQuery = ''
+    var searchResults = []
+    var filterText = ''
+    var nextPageToken = null
+    var loadingMore = false
+    var isPaged = false
     var checked = dict()
     var loadSeq = 0
     var state = 'loading' // loading | ready | error | need_drive
+
+    function sortParams() {
+      if (sortBy === 'name_desc') return { order_by: 'name', order_dir: 'desc' }
+      if (sortBy === 'time_desc') return { order_by: 'modified_at', order_dir: 'desc' }
+      if (sortBy === 'time_asc') return { order_by: 'modified_at', order_dir: 'asc' }
+      if (sortBy === 'size_desc') return { order_by: 'size', order_dir: 'desc' }
+      if (sortBy === 'size_asc') return { order_by: 'size', order_dir: 'asc' }
+      return { order_by: 'name', order_dir: 'asc' }
+    }
 
     function displayPath() {
       return '/' + stack.slice(1).map(function (c) { return c.name }).join('/')
@@ -533,6 +578,68 @@
       if (stack.length === 2 && stack[1].synthetic) return ''
       var segs = stack.slice(1).filter(function (c) { return !c.synthetic }).map(function (c) { return c.name })
       return segs.length ? '/' + segs.join('/') : '/'
+    }
+
+    function syncSearchControls() {
+      var hasText = !!(searchInput.value || '').trim()
+      searchBtn.classList.toggle('hidden', !canSearch)
+      searchClear.classList.toggle('hidden', !hasText && !searchMode)
+      searchInput.placeholder = canSearch
+        ? (opts.files ? '筛选当前目录，按回车全盘搜索' : '筛选当前目录，按回车全盘搜索')
+        : '筛选当前目录…'
+    }
+
+    function clearSearchState() {
+      searchMode = false
+      searchQuery = ''
+      searchResults = []
+      filterText = ''
+      searchInput.value = ''
+      syncSearchControls()
+    }
+
+    function renderRecent() {
+      if (!recentBox || !active()) return
+      var valid = recentTargets.filter(function (t) {
+        return drivesList.some(function (d) { return Number(d.id) === Number(t.drive_id) })
+      })
+      if (!valid.length) {
+        recentBox.classList.add('hidden')
+        recentBox.innerHTML = ''
+        return
+      }
+      var curDrive = Number(driveSel.value) || 0
+      var curPid = String(stack[stack.length - 1].id || '0')
+      var multiDrive = drivesList.length > 1
+      recentBox.classList.remove('hidden')
+      recentBox.innerHTML = '<span class="dp-recent-label">最近秒存：</span>' + valid.map(function (t, i) {
+        var isCur = curDrive === Number(t.drive_id) && curPid === String(t.parent_id || '0')
+        var pathText = t.label || (String(t.parent_id || '0') === '0' ? '/' : ('目录 #' + t.parent_id))
+        var title = (t.drive_name ? t.drive_name + ' ' : '') + pathText
+        var text = (multiDrive && t.drive_name ? t.drive_name + ' ' : '') + pathText
+        return '<span class="dp-chip' + (isCur ? ' active' : '') + '">' +
+          '<button type="button" class="dp-chip-btn" data-recent="' + i + '" title="' + esc(title) + '"' + (disabled ? ' disabled' : '') + '>📁 ' + esc(text) + '</button>' +
+          '<button type="button" class="dp-chip-del" data-recent-del="' + i + '" title="移除记录" aria-label="移除记录"' + (disabled ? ' disabled' : '') + '>×</button>' +
+          '</span>'
+      }).join('')
+    }
+
+    function cmpName(a, b) {
+      return String(a.name || '').localeCompare(String(b.name || ''), 'zh-CN', { numeric: true, sensitivity: 'base' })
+    }
+
+    function sortEntries(items) {
+      return items.slice().sort(function (a, b) {
+        if (!!a.is_dir !== !!b.is_dir) return a.is_dir ? -1 : 1
+        var diff = 0
+        if (sortBy === 'name_desc') diff = cmpName(b, a)
+        else if (sortBy === 'time_desc') diff = (Number(b.modified_at) || 0) - (Number(a.modified_at) || 0)
+        else if (sortBy === 'time_asc') diff = (Number(a.modified_at) || 0) - (Number(b.modified_at) || 0)
+        else if (sortBy === 'size_desc') diff = (Number(b.size) || 0) - (Number(a.size) || 0)
+        else if (sortBy === 'size_asc') diff = (Number(a.size) || 0) - (Number(b.size) || 0)
+        else diff = cmpName(a, b)
+        return diff || cmpName(a, b)
+      })
     }
 
     function render(emptyText) {
@@ -546,72 +653,315 @@
       crumbs.innerHTML = stack.map(function (c, i) {
         return (i ? '<span class="crumb-sep">/</span>' : '') + '<span class="crumb" data-i="' + i + '">' + esc(c.name) + '</span>'
       }).join('')
-      if (!entries.length) {
-        list.innerHTML = '<div class="empty">' + esc(emptyText || (opts.files ? '空目录' : '没有子目录')) + '</div>'
+      renderRecent()
+      syncSearchControls()
+
+      var source = searchMode ? searchResults : entries
+      var q = !searchMode ? filterText.toLowerCase() : ''
+      var filtered = q
+        ? source.filter(function (e) { return String(e.name || '').toLowerCase().indexOf(q) !== -1 })
+        : source
+      // 未加载完的分页目录以 115 服务端 order_by 顺序为准；已拉全或全盘搜索结果由前端即时排
+      shownEntries = (!searchMode && isPaged && nextPageToken) ? filtered : sortEntries(filtered)
+      var showTime = sortBy === 'time_desc' || sortBy === 'time_asc'
+
+      var head = searchMode
+        ? '<div class="dp-search-head">全盘搜索「' + esc(searchQuery) + '」找到 ' + shownEntries.length + ' 项' +
+          (opts.files ? '（可勾选文件或点击文件夹进入）' : '（点击文件夹直接进入）') + '</div>'
+        : ''
+      var moreHtml = (!searchMode && nextPageToken)
+        ? '<div class="dp-more">' +
+          '<button type="button" class="btn small dp-more-btn"' + (disabled || loadingMore ? ' disabled' : '') + '>' +
+          (loadingMore ? '加载中…' : '加载更多（已加载 ' + entries.length + ' 项）') + '</button>' +
+          (q ? '<span class="hint">仅筛选已加载项，可点加载更多或全盘搜</span>' : '') +
+          '</div>'
+        : ''
+
+      if (!shownEntries.length) {
+        var fallbackEmpty = emptyText
+          || (searchMode
+            ? '未找到匹配的' + (opts.files ? '文件或目录' : '目录')
+            : (q ? (nextPageToken ? '当前已加载目录无匹配项，可点下方「加载更多」' : '当前目录无匹配项') + (canSearch ? '，按回车或点「全盘搜」查找整个网盘' : '')
+              : (opts.files ? '空目录' : '没有子目录')))
+        list.innerHTML = head + '<div class="empty">' + esc(fallbackEmpty) + '</div>' + moreHtml
       } else {
-        list.innerHTML = entries.map(function (e, i) {
+        list.innerHTML = head + shownEntries.map(function (e, i) {
           var box = opts.files ? '<input type="checkbox" data-pick="' + i + '"' + (checked[e.id] ? ' checked' : '') + (disabled ? ' disabled' : '') + '>' : ''
+          var loc = searchMode && e.location ? '<span class="dp-loc" title="' + esc('所在目录：' + e.location) + '">' + esc(e.location) + '</span>' : ''
+          var mtime = showTime && Number(e.modified_at) > 0 ? '<span class="hint dp-mtime">' + esc(fmtTime(e.modified_at)) + '</span>' : ''
           return '<div class="entry" data-i="' + i + '">' + box + '<span>' + (e.is_dir ? '📁' : '📄') + '</span>' +
-            '<span class="name">' + esc(e.name) + '</span>' +
-            (e.is_dir ? '' : '<span class="hint">' + fmtSize(e.size) + '</span>') + '</div>'
-        }).join('')
+            '<span class="name" title="' + esc(e.name) + '">' + esc(e.name) + '</span>' +
+            loc + mtime + (e.is_dir ? '' : '<span class="hint">' + fmtSize(e.size) + '</span>') + '</div>'
+        }).join('') + moreHtml
       }
       if (window.DriveCat && typeof DriveCat.resize === 'function') DriveCat.resize()
     }
 
-    function load() {
+    function browseUrl(driveId, parentId, loadOpts) {
+      var qs = ['parent_id=' + encodeURIComponent(parentId)]
+      if (opts.files) qs.push('files=true')
+      if (sortBy !== 'name_asc') {
+        var sp = sortParams()
+        qs.push('order_by=' + encodeURIComponent(sp.order_by))
+        qs.push('order_dir=' + encodeURIComponent(sp.order_dir))
+      }
+      if (loadOpts && loadOpts.pageToken) qs.push('page_token=' + encodeURIComponent(loadOpts.pageToken))
+      if (loadOpts && loadOpts.needAncestors && parentId !== '0') qs.push('include_ancestors=true')
+      return '/drives/' + driveId + '/browse?' + qs.join('&')
+    }
+
+    function load(loadOpts) {
+      loadOpts = loadOpts || {}
       if (!active()) return Promise.resolve()
-      var seq = ++loadSeq
+      var append = !!loadOpts.append
       var driveId = Number(driveSel.value)
-      checked = dict()
-      if (!driveId) {
-        state = 'need_drive'
-        entries = []
-        render(opts.requireExplicitDrive ? '请先选择目标网盘' : '')
+      if (!append) {
+        var seq = ++loadSeq
+        checked = dict()
+        nextPageToken = null
+        loadingMore = false
+        isPaged = false
+        if (!driveId) {
+          state = 'need_drive'
+          entries = []
+          render(opts.requireExplicitDrive ? '请先选择目标网盘' : '')
+          return Promise.resolve()
+        }
+        state = 'loading'
+        if (currentEl) currentEl.textContent = ''
+        list.innerHTML = '<div class="empty">加载中…</div>'
+        setMsg(msg, '')
+        var cur = stack[stack.length - 1]
+        return api('GET', browseUrl(driveId, cur.id, { needAncestors: !!loadOpts.needAncestors }))
+          .then(function (res) {
+            if (!active() || seq !== loadSeq) return
+            if (cur.id !== '0' && Array.isArray(res.ancestors) && res.ancestors.length) {
+              var anc = res.ancestors.filter(function (a) { return a && a.id && String(a.id) !== '0' })
+                .map(function (a) { return { id: String(a.id), name: String(a.name || '') } })
+              if (anc.length) {
+                if (String(anc[anc.length - 1].id) !== String(cur.id)) {
+                  anc.push({ id: String(cur.id), name: cur.name })
+                }
+                stack = [{ id: '0', name: '根目录' }].concat(anc)
+              }
+            }
+            state = 'ready'
+            entries = res.items || []
+            nextPageToken = res.next_page_token || null
+            isPaged = !!res.paged || !!nextPageToken
+            render()
+          })
+          .catch(function (err) { if (!active() || seq !== loadSeq) return; state = 'error'; entries = []; nextPageToken = null; render('目录加载失败'); setMsg(msg, err.message, 'err') })
+      }
+      if (loadingMore || !nextPageToken || !driveId) return Promise.resolve()
+      var moreSeq = loadSeq
+      loadingMore = true
+      render()
+      var curMore = stack[stack.length - 1]
+      return api('GET', browseUrl(driveId, curMore.id, { pageToken: nextPageToken }))
+        .then(function (res) {
+          if (!active() || moreSeq !== loadSeq) return
+          loadingMore = false
+          var seen = dict()
+          entries.forEach(function (it) { seen[it.id] = true })
+          ;(res.items || []).forEach(function (it) {
+            if (!seen[it.id]) { seen[it.id] = true; entries.push(it) }
+          })
+          nextPageToken = res.next_page_token || null
+          isPaged = true
+          render()
+        })
+        .catch(function (err) {
+          if (!active() || moreSeq !== loadSeq) return
+          loadingMore = false
+          setMsg(msg, err.message, 'err')
+          render()
+        })
+    }
+
+    function runSearch() {
+      if (!active() || disabled || !canSearch) return Promise.resolve()
+      var q = (searchInput.value || '').trim()
+      if (!q) {
+        clearSearchState()
+        render()
+        searchInput.focus()
         return Promise.resolve()
       }
-      state = 'loading'
-      if (currentEl) currentEl.textContent = ''
-      list.innerHTML = '<div class="empty">加载中…</div>'
+      var driveId = Number(driveSel.value)
+      if (!driveId) {
+        setMsg(msg, '请先选择目标网盘', 'warn')
+        return Promise.resolve()
+      }
+      var seq = ++loadSeq
+      searchMode = true
+      searchQuery = q
+      searchResults = []
+      checked = dict()
+      syncSearchControls()
       setMsg(msg, '')
-      var cur = stack[stack.length - 1]
-      return api('GET', '/drives/' + driveId + '/browse?parent_id=' + encodeURIComponent(cur.id) + (opts.files ? '&files=true' : ''))
-        .then(function (res) { if (!active() || seq !== loadSeq) return; state = 'ready'; entries = res.items || []; render() })
-        .catch(function (err) { if (!active() || seq !== loadSeq) return; state = 'error'; entries = []; render('目录加载失败'); setMsg(msg, err.message, 'err') })
+      list.innerHTML = '<div class="empty">正在全盘搜索「' + esc(q) + '」…</div>'
+      return api('GET', '/drives/' + driveId + '/search?q=' + encodeURIComponent(q) + (opts.files ? '&files=true' : ''))
+        .then(function (res) {
+          if (!active() || seq !== loadSeq) return
+          searchResults = res.items || []
+          render()
+        })
+        .catch(function (err) {
+          if (!active() || seq !== loadSeq) return
+          searchResults = []
+          render('搜索失败')
+          setMsg(msg, err.message, 'err')
+        })
     }
+
+    function refreshRecent() {
+      if (!showRecent || !active()) return Promise.resolve()
+      return api('GET', '/recent-targets')
+        .then(function (res) {
+          if (!active()) return
+          recentTargets = Array.isArray(res && res.targets) ? res.targets : []
+          renderRecent()
+        })
+        .catch(function () {})
+    }
+
+    if (recentBox) {
+      recentBox.addEventListener('click', function (e) {
+        if (!active() || disabled) return
+        var valid = recentTargets.filter(function (t) {
+          return drivesList.some(function (d) { return Number(d.id) === Number(t.drive_id) })
+        })
+        var delBtn = e.target.closest && e.target.closest('[data-recent-del]')
+        if (delBtn) {
+          var di = Number(delBtn.getAttribute('data-recent-del'))
+          var dt = valid[di]
+          if (!dt) return
+          api('DELETE', '/recent-targets?drive_id=' + encodeURIComponent(dt.drive_id) + '&parent_id=' + encodeURIComponent(dt.parent_id || '0'))
+            .then(function (res) {
+              if (!active()) return
+              recentTargets = Array.isArray(res && res.targets) ? res.targets : recentTargets.filter(function (x) {
+                return !(Number(x.drive_id) === Number(dt.drive_id) && String(x.parent_id || '0') === String(dt.parent_id || '0'))
+              })
+              renderRecent()
+            })
+            .catch(function () {})
+          return
+        }
+        var btn = e.target.closest && e.target.closest('[data-recent]')
+        if (!btn) return
+        var idx = Number(btn.getAttribute('data-recent'))
+        var item = valid[idx]
+        if (!item) return
+        driveSel.value = String(item.drive_id)
+        var pid = String(item.parent_id || '0')
+        var clean = String(item.label || '').trim().replace(/^\/+/, '').replace(/\/+$/, '')
+        stack = pid !== '0'
+          ? [{ id: '0', name: '根目录' }, { id: pid, name: clean || ('目录 #' + pid), synthetic: !clean }]
+          : [{ id: '0', name: '根目录' }]
+        clearSearchState()
+        load({ needAncestors: pid !== '0' })
+      })
+    }
+
+    searchInput.addEventListener('input', function () {
+      if (!active() || disabled) return
+      filterText = (searchInput.value || '').trim()
+      if (searchMode) {
+        searchMode = false
+        searchQuery = ''
+        searchResults = []
+        setMsg(msg, '')
+      }
+      render()
+    })
+    searchInput.addEventListener('keydown', function (e) {
+      if (e.key === 'Enter') {
+        e.preventDefault()
+        if (canSearch) runSearch()
+      } else if (e.key === 'Escape') {
+        clearSearchState()
+        setMsg(msg, '')
+        render()
+      }
+    })
+    sortSel.addEventListener('change', function () {
+      if (!active() || disabled) return
+      sortBy = sortSel.value || 'name_asc'
+      // 目录还有未加载分页时，重新向后端带 order_by / order_dir 拉首页，确保对整层目录排序准确
+      if (!searchMode && nextPageToken) load()
+      else render()
+    })
+    searchBtn.addEventListener('click', function () { runSearch() })
+    searchClear.addEventListener('click', function () {
+      if (!active() || disabled) return
+      clearSearchState()
+      setMsg(msg, '')
+      render()
+    })
 
     crumbs.addEventListener('click', function (e) {
       if (!active() || disabled) return
       var i = e.target.getAttribute && e.target.getAttribute('data-i')
       if (i == null) return
       stack = stack.slice(0, Number(i) + 1)
+      clearSearchState()
       load()
     })
     list.addEventListener('click', function (e) {
       if (!active() || disabled) return
+      if (e.target.closest && e.target.closest('.dp-more-btn')) {
+        load({ append: true })
+        return
+      }
       if (e.target.hasAttribute && e.target.hasAttribute('data-pick')) {
-        var item = entries[Number(e.target.getAttribute('data-pick'))]
-        checked[item.id] = e.target.checked
+        var item = shownEntries[Number(e.target.getAttribute('data-pick'))]
+        if (item) {
+          if (e.target.checked) checked[item.id] = item
+          else delete checked[item.id]
+        }
         return
       }
       var row = e.target.closest && e.target.closest('.entry')
       if (!row) return
-      var entry = entries[Number(row.getAttribute('data-i'))]
-      if (entry && entry.is_dir) { stack.push({ id: entry.id, name: entry.name }); load() }
+      var entry = shownEntries[Number(row.getAttribute('data-i'))]
+      if (entry && entry.is_dir) {
+        var fromSearch = searchMode
+        if (fromSearch) {
+          stack = [{ id: '0', name: '根目录' }, { id: entry.id, name: entry.name }]
+        } else {
+          stack.push({ id: entry.id, name: entry.name })
+        }
+        clearSearchState()
+        load({ needAncestors: fromSearch })
+      }
     })
     driveSel.addEventListener('change', function () {
       if (!active() || disabled) return
       stack = [{ id: '0', name: '根目录' }]
+      clearSearchState()
       load()
     })
 
-    var ready = api('GET', '/drives').then(function (res) {
+    var recentReq = showRecent
+      ? api('GET', '/recent-targets').catch(function () { return { targets: [] } })
+      : Promise.resolve({ targets: [] })
+
+    var ready = Promise.all([api('GET', '/drives'), recentReq]).then(function (pair) {
       if (!active()) return
+      var res = pair[0] || {}
+      var recRes = pair[1] || {}
+      canSearch = res.can_search !== false
+      recentTargets = Array.isArray(recRes.targets) ? recRes.targets : []
       var drives = (res.drives || []).filter(function (d) { return d.is_active })
+      drivesList = drives
       driveSel.innerHTML = drives.length
         ? drives.map(function (d) { return '<option value="' + d.id + '">' + esc(d.name) + '</option>' }).join('')
         : '<option value="">没有可用的 115 网盘</option>'
+      renderRecent()
+      syncSearchControls()
       var initDrive = Number(opts.initialDriveId) || 0
+      var initNeedAncestors = false
       if (initDrive > 0) {
         if (drives.some(function (d) { return Number(d.id) === initDrive })) {
           driveSel.value = String(initDrive)
@@ -619,6 +969,7 @@
           var initLbl = String(opts.initialLabel || '').trim().replace(/^\/+/, '').replace(/\/+$/, '')
           if (initPid && initPid !== '0') {
             stack = [{ id: '0', name: '根目录' }, { id: initPid, name: initLbl || ('目录 #' + initPid), synthetic: !initLbl }]
+            initNeedAncestors = true
           }
         } else if (opts.requireExplicitDrive) {
           state = 'need_drive'
@@ -629,11 +980,12 @@
           return
         }
       }
-      return load()
+      return load({ needAncestors: initNeedAncestors })
     }).catch(function (err) { if (active()) { state = 'error'; setMsg(msg, err.message, 'err') } })
 
     return {
       ready: ready,
+      refreshRecent: refreshRecent,
       destroy: function () {
         alive = false
         loadSeq++
@@ -642,7 +994,12 @@
       setDisabled: function (flag) {
         disabled = !!flag
         driveSel.disabled = disabled
-        $all('input[data-pick]', list).forEach(function (cb) { cb.disabled = disabled })
+        searchInput.disabled = disabled
+        sortSel.disabled = disabled
+        searchBtn.disabled = disabled
+        searchClear.disabled = disabled
+        $all('input[data-pick], .dp-more-btn', list).forEach(function (el) { el.disabled = disabled })
+        if (recentBox) $all('button', recentBox).forEach(function (b) { b.disabled = disabled })
       },
       get: function () {
         var cur = stack[stack.length - 1]
@@ -657,8 +1014,12 @@
         }
       },
       picked: function () {
-        return entries.filter(function (e) { return checked[e.id] })
-          .map(function (e) { return { id: e.id, name: e.name, is_dir: e.is_dir } })
+        return Object.keys(checked).map(function (id) {
+          var e = checked[id]
+          var out = { id: e.id, name: e.name, is_dir: e.is_dir }
+          if (e.parent_id != null) out.parent_id = String(e.parent_id)
+          return out
+        })
       },
     }
   }
@@ -933,6 +1294,7 @@
       })
       allBox.onchange = function () { tree.setAll(allBox.checked) }
       if (!opts.fixedTarget && !picker) picker = DirPicker($('.rf-target', container))
+      else if (picker && picker.refreshRecent) picker.refreshRecent()
     }
 
     function start() {

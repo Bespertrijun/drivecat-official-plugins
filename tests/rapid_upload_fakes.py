@@ -69,7 +69,7 @@ class DriveBusyError(TimeoutError):
 
 class FakeFile:
     def __init__(self, id, name, size=0, is_dir=False, parent_id="0", content_hash=None,
-                 download_id=None):
+                 download_id=None, location=None, modified_at=0):
         self.id = id
         self.name = name
         self.size = size
@@ -77,6 +77,8 @@ class FakeFile:
         self.parent_id = parent_id
         self.content_hash = content_hash
         self.download_id = download_id
+        self.location = location
+        self.modified_at = modified_at
 
 
 class RapidResult:
@@ -133,20 +135,20 @@ class FakeDrive115:
         self._next += 1
         return str(self._next)
 
-    def add_dir(self, parent_id: str, name: str) -> str:
+    def add_dir(self, parent_id: str, name: str, *, modified_at: int = 0) -> str:
         fid = self._id()
-        self.nodes[fid] = FakeFile(fid, name, 0, True, parent_id)
+        self.nodes[fid] = FakeFile(fid, name, 0, True, parent_id, modified_at=modified_at)
         return fid
 
     def add_file(self, parent_id: str, name: str, data: bytes, *, with_hash: bool = True,
-                 with_pickcode: bool = True, in_cloud: bool = True) -> FakeFile:
+                 with_pickcode: bool = True, in_cloud: bool = True, modified_at: int = 0) -> FakeFile:
         fid = self._id()
         digest = sha1_hex(data)
         if in_cloud:
             self.cloud.add(data)
         pickcode = f"pc{self.label}{fid}" if with_pickcode else None
         info = FakeFile(fid, name, len(data), False, parent_id,
-                        digest if with_hash else None, pickcode)
+                        digest if with_hash else None, pickcode, modified_at=modified_at)
         self.nodes[fid] = info
         if pickcode:
             self.data_by_pickcode[pickcode] = data
@@ -177,7 +179,7 @@ class FakeDrive115:
             raise DriveRateLimitError("115 接口触发频率限制，请稍等几分钟再试")
         if self.fail_list:
             raise RuntimeError("list failed")
-        return [FakeFile(n.id, n.name, n.size, n.is_dir, n.parent_id, n.content_hash, n.download_id)
+        return [FakeFile(n.id, n.name, n.size, n.is_dir, n.parent_id, n.content_hash, n.download_id, modified_at=n.modified_at)
                 for n in sorted(self.children(parent_id), key=lambda n: n.id)]
 
     async def list_files_detail(self, parent_id: str = "0"):
@@ -196,7 +198,7 @@ class FakeDrive115:
             anc = self._ancestors_sync(pid)
         else:
             anc = []
-        files = [FakeFile(n.id, n.name, n.size, n.is_dir, n.parent_id, n.content_hash, n.download_id)
+        files = [FakeFile(n.id, n.name, n.size, n.is_dir, n.parent_id, n.content_hash, n.download_id, modified_at=n.modified_at)
                  for n in sorted(self.children(pid), key=lambda n: n.id)]
         return stubs.ListDetailResult(files=files, ancestors=anc)
 
@@ -252,6 +254,46 @@ class FakeDrive115:
         chain.reverse()
         return chain
 
+    async def list_files_page(
+        self,
+        parent_id: str = "0",
+        page_token: Optional[str] = None,
+        limit: int = 100,
+        order_by: str = "name",
+        order_dir: str = "asc",
+    ):
+        await asyncio.sleep(0)
+        if self.auth_expired:
+            raise DriveAuthError("115 cookie expired")
+        if self.rate_limited:
+            raise DriveRateLimitError("115 接口触发频率限制，请稍等几分钟再试")
+        if self.fail_list:
+            raise RuntimeError("list failed")
+        offset = int(page_token) if page_token else 0
+        desc = order_dir == "desc"
+        all_children = [
+            FakeFile(n.id, n.name, n.size, n.is_dir, n.parent_id, n.content_hash, n.download_id, modified_at=n.modified_at)
+            for n in self.children(parent_id)
+        ]
+        dirs = [x for x in all_children if x.is_dir]
+        reg = [x for x in all_children if not x.is_dir]
+
+        def _sort(group):
+            if order_by == "modified_at":
+                group.sort(key=lambda x: (x.modified_at, x.name.lower()), reverse=desc)
+            elif order_by == "size":
+                group.sort(key=lambda x: (x.size, x.name.lower()), reverse=desc)
+            else:
+                group.sort(key=lambda x: x.name.lower(), reverse=desc)
+
+        _sort(dirs)
+        _sort(reg)
+        ordered = dirs + reg
+        page = ordered[offset:offset + limit]
+        next_offset = offset + len(page)
+        next_token = str(next_offset) if next_offset < len(ordered) else None
+        return stubs.ListResult(files=page, next_page_token=next_token)
+
     async def get_ancestors(self, folder_id: str):
         await asyncio.sleep(0)
         if self.auth_expired:
@@ -259,6 +301,24 @@ class FakeDrive115:
         if self.rate_limited:
             raise DriveRateLimitError("115 接口触发频率限制，请稍等几分钟再试")
         return self._ancestors_sync(folder_id)
+
+    async def search_files(self, keyword: str):
+        await asyncio.sleep(0)
+        if self.auth_expired:
+            raise DriveAuthError("115 cookie expired")
+        if self.rate_limited:
+            raise DriveRateLimitError("115 接口触发频率限制，请稍等几分钟再试")
+        if self.fail_list:
+            raise RuntimeError("search failed")
+        ql = str(keyword or "").strip().lower()
+        out = []
+        for n in sorted(self.nodes.values(), key=lambda x: x.id):
+            if ql in n.name.lower():
+                parent = self.nodes.get(str(n.parent_id))
+                loc = parent.name if parent is not None else "根目录"
+                out.append(FakeFile(n.id, n.name, n.size, n.is_dir, n.parent_id,
+                                    n.content_hash, n.download_id, location=loc, modified_at=n.modified_at))
+        return out
 
     async def ensure_dir(self, parent_id: str, name: str) -> str:
         await asyncio.sleep(0)
@@ -360,8 +420,8 @@ OLD_PERMISSION_MAP = {
 }
 NEW_PERMISSION_MAP = {
     "drive.list": [
-        "list_files", "list_files_detail", "list_files_flat", "list_files_flat_detail",
-        "resolve_path", "get_quota", "get_ancestors",
+        "list_files", "list_files_page", "list_files_detail", "list_files_flat", "list_files_flat_detail",
+        "search_files", "resolve_path", "get_quota", "get_ancestors",
     ],
     "drive.rename": ["rename"],
     "drive.upload": ["upload_file", "mkdir", "ensure_dir", "rapid_upload"],

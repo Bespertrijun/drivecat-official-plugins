@@ -10,7 +10,11 @@ import types
 import unittest
 from pathlib import Path
 
-from rapid_upload_fakes import MANIFEST, ROOT, FakeContext, FakeDrive115, Cloud, load_plugin_module
+from rapid_upload_fakes import (
+    MANIFEST, NEW_PERMISSION_MAP, OLD_PERMISSION_MAP, ROOT,
+    Cloud, FakeContext, FakeDrive115, load_plugin_module,
+)
+from devrt import stubs
 
 import rapid_netguard as ng
 import rapid_routes
@@ -73,12 +77,15 @@ class RouteAuthTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.ctx.routers, ["/rapid"])
         paths = {r.path for r in router.routes}
         for path in ("/status", "/settings", "/settings/test-relay", "/drives", "/drives/{drive_id}/browse",
+                     "/drives/{drive_id}/search", "/recent-targets",
                      "/shares", "/shares/{share_id}/pause", "/shares/{share_id}/resume", "/shares/{share_id}",
                      "/receive/preview", "/receive/tasks", "/receive/tasks/{task_id}",
                      "/receive/tasks/{task_id}/retry", "/receive/tasks/{task_id}/cancel", "/codes/export"):
             self.assertIn(path, paths)
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=self.ctx.app), base_url="http://h") as c:
             for method, path in [("GET", "/status"), ("GET", "/shares"), ("GET", "/settings"),
+                                 ("GET", "/recent-targets"), ("DELETE", "/recent-targets?drive_id=1&parent_id=0"),
+                                 ("GET", "/drives/1/search?q=a"),
                                  ("POST", "/receive/preview"), ("GET", "/receive/tasks"),
                                  ("PUT", "/settings"), ("DELETE", "/shares/abc")]:
                 resp = await c.request(method, f"/api/plugins/auth-test/rapid{path}", json={})
@@ -220,6 +227,219 @@ class SsrfGuardTests(unittest.IsolatedAsyncioTestCase):
         finally:
             await sessions.close()
             await runner.cleanup()
+
+
+class DirPickerBackendTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.cloud = Cloud()
+        self.drive1 = FakeDrive115(self.cloud, "D1")
+        self.drive2 = FakeDrive115(self.cloud, "D2")
+        self.movies_id = self.drive1.add_dir("0", "Movies", modified_at=1733500100)
+        self.dune_id = self.drive1.add_dir(self.movies_id, "Dune Collection", modified_at=1733500500)
+        self.drive1.add_file(self.dune_id, "Dune.2021.mkv", b"dune-movie-bytes", modified_at=1733500900)
+        self.drive1.add_dir("0", "Anime")
+        self.drive2.add_dir("0", "Backup")
+        self.ctx = FakeContext("dp-test", Path(self.temp.name), {1: self.drive1, 2: self.drive2})
+        self.ctx.capabilities = stubs.HOST_CAPABILITIES
+        self.plugin = load_plugin_module().RapidUploadPlugin()
+        await self.plugin.on_load(self.ctx)
+        self.addAsyncCleanup(self.plugin.on_unload)
+
+    async def test_recent_targets_record_dedup_cap_delete_and_backfill(self):
+        import httpx
+
+        base = "/api/plugins/dp-test/rapid"
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=self.ctx.app), base_url="http://h") as c:
+            # 初始为空
+            r0 = await c.get(f"{base}/recent-targets")
+            self.assertEqual(r0.status_code, 200)
+            self.assertEqual(r0.json()["targets"], [])
+
+            # 从历史手动任务自动回填，跳过 auto_follow 任务与不存在的网盘
+            self.plugin.receiver.tasks = {
+                "t_old": {
+                    "id": "t_old", "created_at": 100, "auto_follow": False,
+                    "target": {"drive_id": 1, "drive_name": "115-1", "parent_id": self.movies_id, "label": "/Movies"},
+                },
+                "t_new": {
+                    "id": "t_new", "created_at": 200, "auto_follow": False,
+                    "target": {"drive_id": 2, "drive_name": "115-2", "parent_id": "0", "label": "/"},
+                },
+                "t_auto": {
+                    "id": "t_auto", "created_at": 300, "auto_follow": True,
+                    "target": {"drive_id": 1, "drive_name": "115-1", "parent_id": self.dune_id, "label": "/Movies/Dune Collection"},
+                },
+                "t_gone": {
+                    "id": "t_gone", "created_at": 400, "auto_follow": False,
+                    "target": {"drive_id": 99, "drive_name": "gone", "parent_id": "0", "label": "/"},
+                },
+            }
+            r1 = await c.get(f"{base}/recent-targets")
+            targets = r1.json()["targets"]
+            self.assertEqual([(t["drive_id"], t["parent_id"], t["label"]) for t in targets],
+                             [(2, "0", "/"), (1, self.movies_id, "/Movies")])
+
+            # 未落盘前直接删除一条回填记录：保留另一条，且再次 GET 不会把已删记录复活
+            rd1 = await c.delete(f"{base}/recent-targets", params={"drive_id": 2, "parent_id": "0"})
+            self.assertEqual([(t["drive_id"], t["parent_id"]) for t in rd1.json()["targets"]], [(1, self.movies_id)])
+            rd2 = await c.delete(f"{base}/recent-targets", params={"drive_id": 1, "parent_id": self.movies_id})
+            self.assertEqual(rd2.json()["targets"], [])
+            self.assertEqual((await c.get(f"{base}/recent-targets")).json()["targets"], [])
+
+            # 超过 10 条截断 + 同目录重复置顶
+            for i in range(12):
+                self.plugin.receiver._remember_target(
+                    {"drive_id": 1, "drive_name": "115-1", "parent_id": f"dir_{i}", "label": f"/Dir{i}"},
+                    used_at=1000 + i,
+                )
+            self.plugin.receiver._remember_target(
+                {"drive_id": 1, "drive_name": "115-1", "parent_id": "dir_5", "label": "/Dir5"},
+                used_at=2000,
+            )
+            r2 = await c.get(f"{base}/recent-targets")
+            t2 = r2.json()["targets"]
+            self.assertEqual(len(t2), 10)
+            self.assertEqual(t2[0]["parent_id"], "dir_5")
+
+            # 删除单条记录
+            r3 = await c.delete(f"{base}/recent-targets", params={"drive_id": 1, "parent_id": "dir_5"})
+            self.assertEqual(r3.status_code, 200)
+            self.assertNotIn("dir_5", [t["parent_id"] for t in r3.json()["targets"]])
+
+            # 真实手动创建旧分享码接收任务 → 自动记入最近秒存目录并置顶
+            self.plugin.receiver.tasks.clear()
+            digest = self.cloud.add(b"sample-rapid-data")
+            self.drive1.policies[digest] = []
+            code = f"115://sample.bin|{len(b'sample-rapid-data')}|{digest}"
+            rt = await c.post(f"{base}/receive/tasks", json={
+                "text": code, "drive_id": 1, "parent_id": self.dune_id, "target_label": "/Movies/Dune Collection",
+            })
+            self.assertEqual(rt.status_code, 200, rt.text)
+            r4 = await c.get(f"{base}/recent-targets")
+            self.assertEqual(r4.json()["targets"][0]["parent_id"], self.dune_id)
+            self.assertEqual(r4.json()["targets"][0]["label"], "/Movies/Dune Collection")
+
+    async def test_browse_ancestors_and_search_drive_and_errors(self):
+        import httpx
+
+        base = "/api/plugins/dp-test/rapid"
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=self.ctx.app), base_url="http://h") as c:
+            # 能力上报
+            rd = await c.get(f"{base}/drives")
+            self.assertEqual(rd.status_code, 200)
+            self.assertIs(rd.json()["can_search"], True)
+
+            # browse 子目录：默认不请求 ancestors；传 include_ancestors=true 时返回完整 ancestors 链与 modified_at
+            rb_plain = await c.get(f"{base}/drives/1/browse", params={"parent_id": self.dune_id, "files": "true"})
+            self.assertEqual(rb_plain.status_code, 200)
+            self.assertIs(rb_plain.json()["paged"], True)
+            self.assertIsNone(rb_plain.json()["next_page_token"])
+            self.assertNotIn("ancestors", rb_plain.json())
+            self.assertEqual(rb_plain.json()["items"][0]["modified_at"], 1733500900)
+
+            rb = await c.get(
+                f"{base}/drives/1/browse",
+                params={"parent_id": self.dune_id, "files": "true", "include_ancestors": "true"},
+            )
+            self.assertEqual(rb.status_code, 200)
+            self.assertEqual(rb.json()["ancestors"], [
+                {"id": self.movies_id, "name": "Movies"},
+                {"id": self.dune_id, "name": "Dune Collection"},
+            ])
+
+            # 分页 + 服务端 order_by / order_dir + fc_mix=0 目录短路截断 next_page_token
+            big_id = self.drive1.add_dir("0", "BigFolder")
+            self.drive1.add_dir(big_id, "SubA", modified_at=1733500100)
+            self.drive1.add_dir(big_id, "SubB", modified_at=1733500300)
+            self.drive1.add_dir(big_id, "SubC", modified_at=1733500200)
+            self.drive1.add_file(big_id, "tiny.mkv", b"123", modified_at=1733500400)
+            self.drive1.add_file(big_id, "huge.mkv", b"0123456789", modified_at=1733500050)
+            # files=true, limit=2, order_by=modified_at desc -> 第 1 页 2 个目录（SubB, SubC），有 next_page_token
+            rp1 = await c.get(f"{base}/drives/1/browse", params={
+                "parent_id": big_id, "files": "true", "limit": "2",
+                "order_by": "modified_at", "order_dir": "desc",
+            })
+            self.assertEqual(rp1.status_code, 200)
+            self.assertEqual([i["name"] for i in rp1.json()["items"]], ["SubB", "SubC"])
+            self.assertEqual(rp1.json()["next_page_token"], "2")
+            # 第 2 页 -> SubA + tiny.mkv（文件按 modified_at desc 排在 huge.mkv 前）
+            rp2 = await c.get(f"{base}/drives/1/browse", params={
+                "parent_id": big_id, "files": "true", "limit": "2",
+                "page_token": rp1.json()["next_page_token"],
+                "order_by": "modified_at", "order_dir": "desc",
+            })
+            self.assertEqual([i["name"] for i in rp2.json()["items"]], ["SubA", "tiny.mkv"])
+            self.assertEqual(rp2.json()["next_page_token"], "4")
+            # files=false, limit=4 -> 第 1 页含 3 个目录 + 1 个文件，因 fc_mix=0 已遇文件，立刻清空 next_page_token
+            rp_dirs = await c.get(f"{base}/drives/1/browse", params={
+                "parent_id": big_id, "files": "false", "limit": "4",
+                "order_by": "name", "order_dir": "desc",
+            })
+            self.assertEqual([i["name"] for i in rp_dirs.json()["items"]], ["SubC", "SubB", "SubA"])
+            self.assertIsNone(rp_dirs.json()["next_page_token"])
+            # 按大小倒序（files=true）
+            rp_size = await c.get(f"{base}/drives/1/browse", params={
+                "parent_id": big_id, "files": "true", "limit": "10",
+                "order_by": "size", "order_dir": "desc",
+            })
+            self.assertEqual([i["name"] for i in rp_size.json()["items"] if not i["is_dir"]], ["huge.mkv", "tiny.mkv"])
+
+            # 全盘搜索：默认只返回目录；files=true 返回目录 + 文件（目录在前）且带 modified_at
+            rs_dir = await c.get(f"{base}/drives/1/search", params={"q": "dune"})
+            self.assertEqual(rs_dir.status_code, 200)
+            self.assertEqual(len(rs_dir.json()["items"]), 1)
+            self.assertEqual(rs_dir.json()["items"][0]["id"], self.dune_id)
+            self.assertEqual(rs_dir.json()["items"][0]["parent_id"], self.movies_id)
+            self.assertEqual(rs_dir.json()["items"][0]["location"], "Movies")
+            self.assertEqual(rs_dir.json()["items"][0]["modified_at"], 1733500500)
+
+            rs_all = await c.get(f"{base}/drives/1/search", params={"q": "dune", "files": "true"})
+            self.assertEqual(rs_all.status_code, 200)
+            self.assertEqual([i["name"] for i in rs_all.json()["items"]], ["Dune Collection", "Dune.2021.mkv"])
+            self.assertEqual(rs_all.json()["items"][1]["location"], "Dune Collection")
+            self.assertEqual(rs_all.json()["items"][1]["modified_at"], 1733500900)
+
+            # 空白关键词 400 / 未知网盘 404 / 凭证失效 401 / 限流 429
+            self.assertEqual((await c.get(f"{base}/drives/1/search", params={"q": "   "})).status_code, 400)
+            self.assertEqual((await c.get(f"{base}/drives/999/search", params={"q": "dune"})).status_code, 404)
+            self.drive1.auth_expired = True
+            self.assertEqual((await c.get(f"{base}/drives/1/search", params={"q": "dune"})).status_code, 401)
+            self.drive1.auth_expired = False
+            self.drive1.rate_limited = True
+            self.assertEqual((await c.get(f"{base}/drives/1/search", params={"q": "dune"})).status_code, 429)
+            self.drive1.rate_limited = False
+
+    async def test_old_host_fallback_for_browse_and_search(self):
+        import httpx
+
+        old_temp = tempfile.TemporaryDirectory()
+        self.addCleanup(old_temp.cleanup)
+        old_ctx = FakeContext("dp-old", Path(old_temp.name), {1: self.drive1}, permission_map=OLD_PERMISSION_MAP)
+        old_plugin = load_plugin_module().RapidUploadPlugin()
+        await old_plugin.on_load(old_ctx)
+        self.addAsyncCleanup(old_plugin.on_unload)
+
+        base = "/api/plugins/dp-old/rapid"
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=old_ctx.app), base_url="http://h") as c:
+            rd = await c.get(f"{base}/drives")
+            self.assertEqual(rd.status_code, 200)
+            self.assertIs(rd.json()["can_search"], False)
+
+            # browse 降级回 list_files，不因 PermissionError 崩溃，不含 ancestors，仍支持 order_by/order_dir
+            rb = await c.get(f"{base}/drives/1/browse", params={
+                "parent_id": "0", "order_by": "name", "order_dir": "desc",
+            })
+            self.assertEqual(rb.status_code, 200)
+            self.assertIs(rb.json()["paged"], False)
+            self.assertIsNone(rb.json()["next_page_token"])
+            self.assertEqual([i["name"] for i in rb.json()["items"]], ["Movies", "Anime"])
+            self.assertNotIn("ancestors", rb.json())
+
+            # search 返回 501 提示升级
+            rs = await c.get(f"{base}/drives/1/search", params={"q": "dune"})
+            self.assertEqual(rs.status_code, 501)
 
 
 @unittest.skipUnless(BACKEND_PY.is_file() and (BACKEND / "app/plugin/base.py").is_file(),

@@ -5,13 +5,14 @@
 """
 
 import sys
+from datetime import datetime
 from typing import Any, Callable, Dict, List, Optional
 
 from fastapi import APIRouter, Depends, Query
 from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel, Field, field_validator
 
-from rapid_common import HostTooOld, UserError, host_method, is_auth_error, is_rate_limit_error, scan_selection
+from rapid_common import HostTooOld, UserError, host_method, is_auth_error, is_rate_limit_error, optional_host_method, scan_selection
 from rapid_codec import code_path_error, format_code
 from rapid_crypto import MAX_EMPTY_DIRS, MAX_ITEM_ID_CHARS, MAX_ITEMS, MAX_PATH_CHARS
 from rapid_netguard import RelayAddressError, normalize_relay_url, same_origin
@@ -250,21 +251,147 @@ def build_router(plugin: Any) -> APIRouter:
             return {"ok": True, "relay_url": relay}
         return await _guard(run)
 
-    # ── 网盘浏览 ──
+    # ── 网盘浏览与最近秒存目录 ──
+
+    def _has_cap(name: str) -> bool:
+        return name in (getattr(ctx, "capabilities", None) or ())
+
+    def _file_mtime(entry: Any) -> int:
+        for attr in ("modified_at", "modified_time"):
+            val = getattr(entry, attr, None)
+            if val is None or isinstance(val, bool):
+                continue
+            if isinstance(val, (int, float)):
+                return int(val) if val > 0 else 0
+            if isinstance(val, str):
+                s = val.strip()
+                if not s:
+                    continue
+                try:
+                    num = float(s)
+                    return int(num) if num > 0 else 0
+                except ValueError:
+                    pass
+                try:
+                    ts = int(datetime.fromisoformat(s.replace("Z", "+00:00")).timestamp())
+                    return ts if ts > 0 else 0
+                except ValueError:
+                    continue
+        return 0
 
     @router.get("/drives")
     async def list_drives():
-        return {"drives": drives_115()}
+        return {"drives": drives_115(), "can_search": _has_cap("drive.search_files")}
+
+    @router.get("/recent-targets")
+    async def list_recent_targets():
+        active = {int(d["id"]): d["name"] for d in drives_115() if d["is_active"]}
+        return {"targets": plugin.receiver.list_recent_targets(active)}
+
+    @router.delete("/recent-targets")
+    async def delete_recent_target(drive_id: int = Query(..., ge=1),
+                                   parent_id: str = Query("0", max_length=200)):
+        active = {int(d["id"]): d["name"] for d in drives_115() if d["is_active"]}
+        return {"targets": plugin.receiver.remove_recent_target(drive_id, parent_id, active)}
+
+    _VALID_ORDER_BY = frozenset({"name", "modified_at", "size"})
+    _VALID_ORDER_DIR = frozenset({"asc", "desc"})
+
+    def _sort_browse_items(items: List[Dict[str, Any]], order_by: str, order_dir: str) -> None:
+        desc = order_dir == "desc"
+        # 文件夹始终排在文件前面，同类型内按 order_by + order_dir 排序
+        dirs = [i for i in items if i["is_dir"]]
+        reg = [i for i in items if not i["is_dir"]]
+
+        def _sort_group(group: List[Dict[str, Any]]) -> None:
+            if order_by == "modified_at":
+                group.sort(key=lambda i: (i["modified_at"], i["name"].lower()), reverse=desc)
+            elif order_by == "size":
+                group.sort(key=lambda i: (i["size"], i["name"].lower()), reverse=desc)
+            else:
+                group.sort(key=lambda i: i["name"].lower(), reverse=desc)
+
+        _sort_group(dirs)
+        _sort_group(reg)
+        items[:] = dirs + reg
 
     @router.get("/drives/{drive_id}/browse")
-    async def browse(drive_id: int, parent_id: str = Query("0", max_length=200),
-                     files: bool = False):
+    async def browse(
+        drive_id: int,
+        parent_id: str = Query("0", max_length=200),
+        files: bool = False,
+        page_token: Optional[str] = Query(None, max_length=200),
+        limit: int = Query(100, ge=1, le=500),
+        order_by: str = Query("name", max_length=32),
+        order_dir: str = Query("asc", max_length=8),
+        include_ancestors: bool = False,
+    ):
         async def run():
             if not any(d["id"] == drive_id for d in drives_115()):
                 raise UserError("网盘不存在或不是 115 网盘", 404)
+            ob = order_by if order_by in _VALID_ORDER_BY else "name"
+            od = order_dir if order_dir in _VALID_ORDER_DIR else "asc"
             drive = await ctx.get_drive(drive_id)
+            caps = getattr(ctx, "capabilities", None)
+            page_fn = optional_host_method(drive, "list_files_page")
+            if caps is not None and "drive.list_files_page" not in caps:
+                page_fn = None
+
+            ancestors = None
+            next_token: Optional[str] = None
+            paged = False
             try:
-                entries = await drive.list_files(parent_id)
+                if page_fn is not None:
+                    res = await page_fn(
+                        parent_id, page_token=page_token, limit=limit,
+                        order_by=ob, order_dir=od,
+                    )
+                    raw_entries = list(getattr(res, "files", None) or [])
+                    next_token = getattr(res, "next_page_token", None) or None
+                    if files:
+                        entries = raw_entries
+                    else:
+                        entries = [f for f in raw_entries if f.is_dir]
+                        # 115 fc_mix=0 保证文件夹都在文件前面；本页一旦出现文件，后面不会再有子目录
+                        if any(not f.is_dir for f in raw_entries):
+                            next_token = None
+                    paged = True
+                    if include_ancestors and parent_id != "0" and not page_token:
+                        anc_fn = optional_host_method(drive, "get_ancestors")
+                        if anc_fn is not None and (caps is None or "drive.get_ancestors" in caps):
+                            try:
+                                raw_anc = await anc_fn(parent_id)
+                                parsed = [
+                                    {"id": str(a["id"]), "name": str(a.get("name") or "")}
+                                    for a in (raw_anc or [])
+                                    if isinstance(a, dict) and a.get("id") and str(a["id"]) != "0"
+                                ]
+                                if parsed:
+                                    ancestors = parsed
+                            except Exception as anc_exc:  # noqa: BLE001
+                                if is_auth_error(anc_exc) or is_rate_limit_error(anc_exc):
+                                    raise
+                else:
+                    detail_fn = (
+                        optional_host_method(drive, "list_files_detail")
+                        if include_ancestors and parent_id != "0" else None
+                    )
+                    if detail_fn is not None:
+                        try:
+                            res = await detail_fn(parent_id)
+                            entries = res.files
+                            raw_anc = getattr(res, "ancestors", None) or []
+                            parsed = [
+                                {"id": str(a["id"]), "name": str(a.get("name") or "")}
+                                for a in raw_anc
+                                if isinstance(a, dict) and a.get("id") and str(a["id"]) != "0"
+                            ]
+                            if parsed:
+                                ancestors = parsed
+                        except (AttributeError, NotImplementedError, PermissionError):
+                            entries = await drive.list_files(parent_id)
+                    else:
+                        entries = await drive.list_files(parent_id)
             except Exception as exc:  # noqa: BLE001
                 if is_auth_error(exc):
                     raise UserError("115 登录已失效，请先在 DriveCat 重新登录", 401) from None
@@ -272,7 +399,58 @@ def build_router(plugin: Any) -> APIRouter:
                     raise UserError(str(exc) or "115 接口触发频率限制，请稍等几分钟再试", 429) from None
                 raise UserError(f"读取目录失败：{exc}", 502) from None
             items = [
-                {"id": str(f.id), "name": f.name, "is_dir": bool(f.is_dir), "size": f.size or 0}
+                {
+                    "id": str(f.id), "name": f.name, "is_dir": bool(f.is_dir),
+                    "size": f.size or 0, "modified_at": _file_mtime(f),
+                }
+                for f in entries if files or f.is_dir
+            ]
+            if not paged:
+                _sort_browse_items(items, ob, od)
+            out: Dict[str, Any] = {
+                "items": items,
+                "next_page_token": next_token,
+                "paged": paged,
+            }
+            if ancestors is not None:
+                out["ancestors"] = ancestors
+            return out
+        return await _guard(run)
+
+    @router.get("/drives/{drive_id}/search")
+    async def search_drive(drive_id: int, q: str = Query(..., min_length=1, max_length=200),
+                           files: bool = False):
+        async def run():
+            if not any(d["id"] == drive_id for d in drives_115()):
+                raise UserError("网盘不存在或不是 115 网盘", 404)
+            keyword = q.strip()
+            if not keyword:
+                raise UserError("请输入搜索关键词", 400)
+            drive = await ctx.get_drive(drive_id)
+            caps = getattr(ctx, "capabilities", None)
+            search_fn = optional_host_method(drive, "search_files")
+            if search_fn is None or (caps is not None and "drive.search_files" not in caps):
+                raise UserError("当前 DriveCat 版本不支持全盘搜索，请升级 DriveCat", 501)
+            try:
+                entries = await search_fn(keyword)
+            except NotImplementedError:
+                raise UserError("当前网盘不支持全盘搜索", 501) from None
+            except Exception as exc:  # noqa: BLE001
+                if is_auth_error(exc):
+                    raise UserError("115 登录已失效，请先在 DriveCat 重新登录", 401) from None
+                if is_rate_limit_error(exc):
+                    raise UserError(str(exc) or "115 接口触发频率限制，请稍等几分钟再试", 429) from None
+                raise UserError(f"搜索失败：{exc}", 502) from None
+            items = [
+                {
+                    "id": str(f.id),
+                    "name": f.name,
+                    "is_dir": bool(f.is_dir),
+                    "size": f.size or 0,
+                    "modified_at": _file_mtime(f),
+                    "parent_id": str(getattr(f, "parent_id", "0") or "0"),
+                    "location": str(getattr(f, "location", "") or ""),
+                }
                 for f in entries if files or f.is_dir
             ]
             items.sort(key=lambda i: (not i["is_dir"], i["name"]))

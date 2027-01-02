@@ -70,30 +70,31 @@
         <label class="field" for="set-group-token">建群口令（选填，仅在你的 Relay 配置了 GROUP_CREATE_TOKEN 时需要）</label>
         <div class="inline"><input type="password" id="set-group-token" autocomplete="off" placeholder="留空表示不修改"><label class="row" style="white-space:nowrap"><input type="checkbox" id="set-group-token-clear"> 清除已存口令</label></div>
         <p class="hint" id="set-group-token-hint"></p>
-      </div>
-      <div class="grid2">
-        <div class="card">
-          <h3 style="margin-top:0">分享方（应答校验）</h3>
-          <label class="field" for="set-pending">同时处理的校验请求上限</label>
-          <input type="number" id="set-pending" min="1" max="200">
-          <label class="field" for="set-minrange">最小校验区间（字节，到达文件末尾的区间除外）</label>
-          <input type="number" id="set-minrange" min="1" max="1048576">
-          <label class="field" for="set-ranges">单个文件每小时最多应答的不同区间数</label>
-          <input type="number" id="set-ranges" min="1" max="1000">
-        </div>
-        <div class="card">
-          <h3 style="margin-top:0">接收方（秒存）</h3>
-          <label class="field" for="set-conc">同时秒存的文件数</label>
-          <input type="number" id="set-conc" min="1" max="5">
-          <label class="field" for="set-interval">每个文件之间的间隔（毫秒）</label>
-          <input type="number" id="set-interval" min="0" max="60000">
-          <p class="hint" style="margin-top:8px">并发调高、间隔调低更快，但更容易触发 115 风控。</p>
-        </div>
-      </div>
-      <div class="row"><button class="btn primary" id="set-save">保存设置</button></div>
-      <div class="msg" id="set-msg"></div>
 
-      <div class="card" style="margin-top:12px">
+        <div class="grid2 settings-split">
+          <div>
+            <h3 style="margin-top:0">分享方（应答校验）</h3>
+            <label class="field" for="set-pending">同时处理的校验请求上限</label>
+            <input type="number" id="set-pending" min="1" max="200">
+            <label class="field" for="set-minrange">最小校验区间（字节，到达文件末尾的区间除外）</label>
+            <input type="number" id="set-minrange" min="1" max="1048576">
+            <label class="field" for="set-ranges">单个文件每小时最多应答的不同区间数</label>
+            <input type="number" id="set-ranges" min="1" max="1000">
+          </div>
+          <div>
+            <h3 style="margin-top:0">接收方（秒存）</h3>
+            <label class="field" for="set-conc">同时秒存的文件数</label>
+            <input type="number" id="set-conc" min="1" max="5">
+            <label class="field" for="set-interval">每个文件之间的间隔（毫秒）</label>
+            <input type="number" id="set-interval" min="0" max="60000">
+            <p class="hint" style="margin-top:8px">并发调高、间隔调低更快，但更容易触发 115 风控。</p>
+          </div>
+        </div>
+        <div class="row end" style="margin-top:14px"><button class="btn primary" id="set-save">保存设置</button></div>
+        <div class="msg" id="set-msg"></div>
+      </div>
+
+      <div class="card">
         <h3 style="margin-top:0">个人自动追更完成通知</h3>
         <p class="hint">仅在你开启了群内「单资源自动追更」且后台增量秒存结束时推送；115 登录失效告警仍由 DriveCat 宿主与通知插件负责。</p>
         <h4 style="margin:8px 0 4px">Telegram Bot</h4>
